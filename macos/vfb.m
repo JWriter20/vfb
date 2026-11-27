@@ -16,7 +16,9 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,9 +62,69 @@
 @end
 
 #define READY_TIMEOUT_S 15.0
+// Every display change makes WindowServer re-lay out each app's windows and
+// colorsync rebuild every display's profile. Changes that arrive faster than
+// that settles pile up: on 2026-11-26, 30 back-to-back create/remove cycles
+// left colorsync.displayservices answering display-info requests at ~12/s for
+// ten hours, every display query took 30-75 s, and WindowServer finally
+// exited and logged the session out. So vfb makes one change at a time, per
+// user, and leaves a gap after each.
+#define SETTLE_S 2.0
+#define REMOVE_TIMEOUT_S 10.0
 
 // Held for the life of the process: releasing it removes the display.
 static CGVirtualDisplay *g_display;
+static CGDirectDisplayID g_did;
+static volatile BOOL g_removed;  // set by the reconfiguration callback
+static int g_lockfd = -1;
+static BOOL g_waiting;      // still waiting for the display to come up
+static void (^g_check)(void);  // runs the readiness check
+
+static double now_s(void) { return CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970; }
+
+// Take the change lock, then wait out the gap since the last change, which
+// the lock file holds as a timestamp. A vfb that was SIGKILLed never writes
+// its removal time, so the gap after it is measured from its creation.
+static void change_begin(void) {
+    if (g_lockfd < 0) {
+        const char *tmp = getenv("TMPDIR");
+        char path[1024];
+        snprintf(path, sizeof path, "%s/vfb-%u.lock", tmp && *tmp ? tmp : "/tmp", getuid());
+        g_lockfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (g_lockfd < 0) return;  // no lock dir: carry on unserialised
+    }
+    while (flock(g_lockfd, LOCK_EX) < 0) {}
+    char buf[64] = {0};
+    double last = pread(g_lockfd, buf, sizeof buf - 1, 0) > 0 ? atof(buf) : 0;
+    double wait = last + SETTLE_S - now_s();
+    if (wait > SETTLE_S) wait = SETTLE_S;  // clock went backwards
+    if (wait > 0) usleep((useconds_t)(wait * 1e6));
+}
+
+static void change_end(void) {
+    if (g_lockfd < 0) return;
+    char buf[64];
+    int n = snprintf(buf, sizeof buf, "%.3f\n", now_s());
+    if (ftruncate(g_lockfd, 0) == 0 && pwrite(g_lockfd, buf, (size_t)n, 0) != n) {}
+    flock(g_lockfd, LOCK_UN);
+}
+
+static void reconfigured(CGDirectDisplayID id, CGDisplayChangeSummaryFlags flags, void *_u) {
+    if (id != g_did || (flags & kCGDisplayBeginConfigurationFlag)) return;
+    if (flags & kCGDisplayRemoveFlag) g_removed = YES;
+    else if (g_waiting && g_check) g_check();
+}
+
+// Remove the display on the way out and wait until WindowServer says it is
+// gone, holding the change lock so the next vfb waits for it.
+static void remove_display(void) {
+    if (!g_display) return;
+    change_begin();
+    g_display = nil;  // the last reference: this removes the display
+    for (double end = now_s() + REMOVE_TIMEOUT_S; !g_removed && now_s() < end;)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    change_end();
+}
 
 static void die(const char *fmt, ...) {
     va_list ap;
@@ -183,9 +245,12 @@ int main(int argc, char **argv) {
         desc.whitePoint = CGPointMake(0.3127, 0.3290);
         desc.terminationHandler = ^(id _a, CGVirtualDisplay *_d) {
             fputs("vfb: the system removed the virtual display\n", stderr);
+            g_removed = YES;
             exit(3);
         };
 
+        CGDisplayRegisterReconfigurationCallback(reconfigured, NULL);
+        change_begin();  // released once the display is up, or at exit
         CGVirtualDisplay *display = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
         if (!display || !display.displayID)
             die("could not create a virtual display (no GUI session? run inside the "
@@ -202,6 +267,9 @@ int main(int argc, char **argv) {
 
         g_display = display;
         CGDirectDisplayID did = display.displayID;
+        g_did = did;
+        display = nil;  // g_display holds the only reference
+        atexit(remove_display);
 
         // Stop on SIGTERM/SIGINT/SIGHUP; exiting removes the display.
         int sigs[] = {SIGTERM, SIGINT, SIGHUP};
@@ -238,13 +306,18 @@ int main(int argc, char **argv) {
             (void)CFBridgingRetain(in);
         }
 
-        // Report the display once WindowServer has it online in our mode.
+        // Report the display once WindowServer has it online in our mode. The
+        // check runs when WindowServer says our display changed, and on a slow
+        // timer in case that notice never comes, not on a tight poll: every
+        // query is a round trip to WindowServer while it is reconfiguring.
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + READY_TIMEOUT_S;
+        g_waiting = YES;
         __block dispatch_source_t poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                                 dispatch_get_main_queue());
-        dispatch_source_set_timer(poll, DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(poll, ^{
+        g_check = ^{
+            if (!g_waiting) return;
             if (display_ready(did, width, height)) {
+                g_waiting = NO;
                 dispatch_source_cancel(poll);
                 char line[128];
                 int n;
@@ -255,10 +328,12 @@ int main(int argc, char **argv) {
                 } else {
                     n = snprintf(line, sizeof line, "%u\n", did);
                 }
+                change_end();  // up: the next vfb may start its change
                 int fd = displayfd >= 0 ? displayfd : STDOUT_FILENO;
                 if (write(fd, line, (size_t)n) != n) die("could not write the display number");
                 if (displayfd >= 0 && displayfd != STDOUT_FILENO) close(displayfd);
             } else if (CFAbsoluteTimeGetCurrent() > deadline) {
+                g_waiting = NO;
                 CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
                 die("display %u not ready in %.0fs (online=%d mode=%zux%zu px=%zux%zu, want %ux%u)",
                     did, READY_TIMEOUT_S, CGDisplayIsOnline(did),
@@ -266,9 +341,14 @@ int main(int argc, char **argv) {
                     m ? CGDisplayModeGetPixelWidth(m) : 0, m ? CGDisplayModeGetPixelHeight(m) : 0,
                     width, height);
             }
-        });
+        };
+        dispatch_source_set_timer(poll, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(poll, ^{ g_check(); });
         dispatch_resume(poll);
 
-        dispatch_main();
+        // The reconfiguration callback is delivered on the main run loop, so
+        // run that (it also drains the main dispatch queue).
+        CFRunLoopRun();
+        return 0;
     }
 }

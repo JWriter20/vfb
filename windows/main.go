@@ -17,8 +17,14 @@
 //
 // The display number is N of \\.\DISPLAYN, the GDI device name a client
 // matches against its monitors. With -report geometry the line is
-// "N X Y W H SCALE": the monitor's rectangle on the desktop and its scale
-// (always 1; per-monitor DPI is not set yet).
+// "N X Y W H SCALE": the monitor's rectangle on the desktop in pixels and
+// the scale Windows gives it (its effective DPI / 96, e.g. 2 at 200%), so a
+// window that fills it is W/SCALE x H/SCALE in the browser's CSS pixels.
+//
+// A vfb that is killed (TerminateProcess) cannot detach its monitor. It
+// leaves a marker, %LOCALAPPDATA%\vfb\DISPLAYn.attached, so the next vfb to
+// claim that monitor knows the attach was vfb's and detaches it when it is
+// done; a pool monitor someone attached by hand has no marker and stays.
 //
 // -eofexit stops vfb when its stdin closes. That is the graceful stop on
 // Windows, where a console-less child gets no signal, and it lets vfb detach
@@ -41,11 +47,15 @@ import (
 var (
 	user32   = syscall.NewLazyDLL("user32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+	shcore   = syscall.NewLazyDLL("shcore.dll")
 
 	procEnumDisplayDevicesW    = user32.NewProc("EnumDisplayDevicesW")
 	procEnumDisplaySettingsW   = user32.NewProc("EnumDisplaySettingsW")
 	procChangeDisplaySettingsW = user32.NewProc("ChangeDisplaySettingsExW")
 	procCreateMutexW           = kernel32.NewProc("CreateMutexW")
+	procSetDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
+	procMonitorFromPoint       = user32.NewProc("MonitorFromPoint")
+	procGetDpiForMonitor       = shcore.NewProc("GetDpiForMonitor")
 )
 
 const (
@@ -63,6 +73,10 @@ const (
 
 	errorAlreadyExists = 183
 	synchronize        = 0x00100000
+
+	dpiAwarePerMonitorV2 = ^uintptr(3) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
+	monitorDefaultToNull = 0
+	mdtEffectiveDPI      = 0
 
 	readyTimeout = 15 * time.Second
 	// The driver's monitors report this EDID manufacturer/product.
@@ -122,7 +136,7 @@ type display struct {
 
 func die(code int, format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "vfb: "+format+"\n", a...)
-	os.Exit(code)
+	exit(code) // detaches a monitor this vfb attached
 }
 
 func utf16(s string) *uint16 {
@@ -268,6 +282,42 @@ func setMode(d display, width, height, refresh uint32, all []display) {
 	}
 }
 
+// marker is the file that says vfb attached display n and has not detached it.
+func marker(n int) string {
+	dir := os.Getenv("LOCALAPPDATA")
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	return dir + `\vfb\DISPLAY` + strconv.Itoa(n) + ".attached"
+}
+
+func markAttached(n int) {
+	m := marker(n)
+	os.MkdirAll(m[:strings.LastIndex(m, `\`)], 0o700)
+	os.WriteFile(m, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+}
+
+func hasMarker(n int) bool {
+	_, err := os.Stat(marker(n))
+	return err == nil
+}
+
+// scaleAt is the scale Windows gives the monitor at a desktop point: its
+// effective DPI over 96. The process is per-monitor DPI aware (main), or
+// Windows would answer 96 for every monitor.
+func scaleAt(x, y int32) float64 {
+	pt := uintptr(uint32(x)) | uintptr(uint32(y))<<32
+	h, _, _ := procMonitorFromPoint.Call(pt, monitorDefaultToNull)
+	if h == 0 {
+		return 1
+	}
+	var dx, dy uint32
+	if r, _, _ := procGetDpiForMonitor.Call(h, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy))); r != 0 || dx == 0 {
+		return 1
+	}
+	return float64(dx) / 96
+}
+
 // detach removes a display from the desktop, undoing an attach by setMode.
 func detach(name string) {
 	var dm devMode
@@ -336,6 +386,8 @@ var ignored = map[string]int{
 }
 
 func main() {
+	// Physical pixels everywhere, and the real DPI of each monitor.
+	procSetDpiAwarenessContext.Call(dpiAwarePerMonitorV2)
 	args := os.Args[1:]
 	match := defaultMatch
 	if len(args) == 2 && args[0] == "detach" {
@@ -344,6 +396,7 @@ func main() {
 			usage()
 		}
 		detach(`\\.\DISPLAY` + strconv.Itoa(n))
+		os.Remove(marker(n))
 		return
 	}
 	list := len(args) > 0 && args[0] == "list"
@@ -423,6 +476,8 @@ func main() {
 			use := "free"
 			if claimed(d) {
 				use = "claimed"
+			} else if d.attached && hasMarker(d.number) {
+				use = "stale" // a killed vfb left it attached; the next vfb detaches it
 			}
 			fmt.Printf("%d\t%s\t%s\t%s\n", d.number, use, state, d.monitor)
 		}
@@ -446,11 +501,17 @@ func main() {
 		die(1, "all %d virtual monitors are in use; raise <monitors><count> in vdd_settings.xml", len(pool))
 	}
 
-	setMode(*mine, width, height, refresh, displays())
-	if !mine.attached {
-		name := mine.name
-		cleanup = func() { detach(name) }
+	// Ours to detach at exit if we attach it, or if a vfb that was killed
+	// attached it and left the marker.
+	if !mine.attached || hasMarker(mine.number) {
+		markAttached(mine.number)
+		name, n := mine.name, mine.number
+		cleanup = func() {
+			detach(name)
+			os.Remove(marker(n))
+		}
 	}
+	setMode(*mine, width, height, refresh, displays())
 
 	if eofexit {
 		go func() {
@@ -474,7 +535,9 @@ func main() {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if geometry {
-		fmt.Printf("%d %d %d %d %d 1\n", mine.number, dm.PositionX, dm.PositionY, dm.PelsWidth, dm.PelsHeight)
+		scale := scaleAt(dm.PositionX+int32(dm.PelsWidth/2), dm.PositionY+int32(dm.PelsHeight/2))
+		fmt.Printf("%d %d %d %d %d %s\n", mine.number, dm.PositionX, dm.PositionY, dm.PelsWidth, dm.PelsHeight,
+			strconv.FormatFloat(scale, 'f', -1, 64))
 	} else {
 		fmt.Printf("%d\n", mine.number)
 	}

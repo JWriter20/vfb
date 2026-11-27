@@ -23,7 +23,7 @@ vfb detach N                (Windows)
 ```
 
 - `-displayfd FD` writes the display number and a newline to FD once the display is up at the asked-for mode. Without it the number goes to stdout. On Windows only `1` (stdout) is supported, since a child inherits no other descriptor.
-- `-report geometry` makes the line `N X Y W H SCALE`: where the display sits on the desktop (points on macOS, pixels on Windows) and its backing scale. A browser uses this to put its window there.
+- `-report geometry` makes the line `N X Y W H SCALE`: where the display sits on the desktop (points on macOS, pixels on Windows) and its scale: the backing scale on macOS, the system's display scaling (effective DPI / 96) on Windows. A browser window that fills the display is W x H CSS pixels on macOS and W/SCALE x H/SCALE on Windows.
 - `-eofexit` stops vfb when its stdin closes. This is the graceful stop on Windows, where a console-less child gets no signal; it lets vfb detach the monitor it attached. A launcher that holds vfb's stdin also stops vfb if the launcher dies.
 - vfb exits with its parent unless `-noparentwatch` is given.
 - Common Xvfb flags (`-ac`, `-nolisten tcp`, `-nocursor`, `-br`, `-extension X`, `+extension X`, `-fp X`, `-dpi X`) are accepted and ignored.
@@ -34,7 +34,7 @@ vfb detach N                (Windows)
 
 ### Windows
 
-The driver's monitors are a fixed pool, set by `count` in `C:\VirtualDisplayDriver\vdd_settings.xml`. vfb claims a free one with a session-local mutex (`Local\vfb-DISPLAYn`), attaches it to the right of the rightmost monitor, sets the mode, and detaches it on exit. A mode has to be listed in the driver's `resolutions` first; vfb names the available ones when it is not. `vfb list` shows the pool, and `vfb detach N` detaches a monitor a killed vfb left behind.
+The driver's monitors are a fixed pool, set by `count` in `C:\VirtualDisplayDriver\vdd_settings.xml`. vfb claims a free one with a session-local mutex (`Local\vfb-DISPLAYn`), attaches it to the right of the rightmost monitor, sets the mode, and detaches it on exit. A mode has to be listed in the driver's `resolutions` first; vfb names the available ones when it is not. `vfb list` shows the pool. A killed vfb cannot detach its monitor; it leaves a marker in `%LOCALAPPDATA%\vfb`, `vfb list` shows that monitor as `stale`, and the next vfb to claim it detaches it when it stops. `vfb detach N` detaches one by hand.
 
 Run vfb inside the interactive session whose desktop it extends (for automation, a scheduled task with `LogonType Interactive`); from a service or ssh session it finds no monitors.
 
@@ -44,3 +44,7 @@ Run vfb inside the interactive session whose desktop it extends (for automation,
 macos/build.sh                  # universal binary, ad-hoc signed
 cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vfb.exe .
 ```
+
+## macOS: display changes are spaced out
+
+Every display added or removed makes WindowServer re-lay out every window and colorsync rebuild every profile. Back-to-back changes can put colorsync into a loop that leaves WindowServer unresponsive for hours. vfb therefore serialises its changes across processes with a lock in `$TMPDIR`, leaves at least 2 s (SETTLE) between one change and the next, and waits for WindowServer's reconfiguration callback before reporting a display ready or exiting after removing it.
