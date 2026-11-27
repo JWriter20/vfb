@@ -94,6 +94,16 @@ static void user_tmp_path(char *out, size_t size, const char *name) {
 // the registry at one device per vfb that ever ran at the same time.
 static void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 
+// Objects that live as long as the process. Held here, not just retained, so
+// they stay reachable and `leaks` (tests/smoke.py) reports none.
+static dispatch_source_t g_sources[8];
+static void keep(dispatch_source_t s) {
+    for (int i = 0; i < 8; i++)
+        if (!g_sources[i]) { g_sources[i] = s; return; }
+    die("too many dispatch sources");
+}
+static id g_settings;
+
 #define SLOTS 256
 static unsigned claim_slot(void) {
     for (unsigned k = 0; k < SLOTS; k++) {
@@ -324,6 +334,7 @@ int main(int argc, char **argv) {
                                                          refreshRate:refresh]];
         settings.modes = modes;
         if (![display applySettings:settings]) die("applySettings failed");
+        g_settings = settings;
 
         g_display = display;
         CGDirectDisplayID did = display.displayID;
@@ -339,7 +350,7 @@ int main(int argc, char **argv) {
                                                          sigs[i], 0, dispatch_get_main_queue());
             dispatch_source_set_event_handler(s, ^{ exit(0); });
             dispatch_resume(s);
-            (void)CFBridgingRetain(s);
+            keep(s);
         }
 
         // Exit with the parent, like Xvfb under setpriv --pdeathsig.
@@ -350,7 +361,7 @@ int main(int argc, char **argv) {
                                                          DISPATCH_PROC_EXIT, dispatch_get_main_queue());
             dispatch_source_set_event_handler(p, ^{ exit(0); });
             dispatch_resume(p);
-            (void)CFBridgingRetain(p);
+            keep(p);
             if (getppid() != ppid) exit(0);  // parent died before the watch began
         }
 
@@ -363,7 +374,7 @@ int main(int argc, char **argv) {
                 if (read(STDIN_FILENO, buf, sizeof buf) <= 0) exit(0);
             });
             dispatch_resume(in);
-            (void)CFBridgingRetain(in);
+            keep(in);
         }
 
         // Report the display once WindowServer has it online in our mode.
