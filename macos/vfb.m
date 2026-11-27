@@ -71,6 +71,9 @@
 // exited and logged the session out. So vfb makes one change at a time, per
 // user, and leaves a gap after each.
 #define SETTLE_S 2.0
+#define PLACEHOLDER_S 4.0  // how long a 1x1 placeholder mode may last
+#define RESWITCH_S 3.0     // how long a switch may take before it is made again
+#define MAX_SWITCHES 4
 #define REMOVE_TIMEOUT_S 10.0
 
 // Held for the life of the process: releasing it removes the display.
@@ -401,7 +404,12 @@ int main(int argc, char **argv) {
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + READY_TIMEOUT_S;
         __block dispatch_source_t poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                                 dispatch_get_main_queue());
-        __block BOOL switched = NO;
+        // A reused identity can first come online in a 1x1 placeholder mode
+        // while WindowServer is still bringing it up (seen on Intel VMs). A
+        // switch made then reports success and is lost, so wait for a real
+        // mode (or PLACEHOLDER_S), and switch again if one has not taken.
+        __block int switches = 0;
+        __block CFAbsoluteTime online_at = 0, switched_at = 0;
         static char last[96];  // the last traced state
         dispatch_source_set_event_handler(poll, ^{
             if (g_debug) {
@@ -413,11 +421,19 @@ int main(int argc, char **argv) {
                 if (dm) CGDisplayModeRelease(dm);
                 if (strcmp(now, last)) trace("%s", strcpy(last, now));
             }
-            if (!switched && CGDisplayIsOnline(did) && !display_ready(did, width, height, scale)) {
+            CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+            if (CGDisplayIsOnline(did) && !display_ready(did, width, height, scale)) {
                 CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
                 if (m) {  // online in some other mode: the identity's last one
+                    BOOL placeholder = CGDisplayModeGetPixelWidth(m) <= 1;
                     CGDisplayModeRelease(m);
-                    switched = switch_mode(did, width, height, scale);
+                    if (!online_at) online_at = t;
+                    if ((!placeholder || t - online_at > PLACEHOLDER_S) &&
+                        (!switches || t - switched_at > RESWITCH_S) && switches < MAX_SWITCHES) {
+                        switch_mode(did, width, height, scale);
+                        switches++;
+                        switched_at = CFAbsoluteTimeGetCurrent();
+                    }
                 }
             }
             if (display_ready(did, width, height, scale)) {
@@ -438,11 +454,11 @@ int main(int argc, char **argv) {
             } else if (CFAbsoluteTimeGetCurrent() > deadline) {
                 dispatch_source_cancel(poll);
                 CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
-                die("display %u not ready in %.0fs (online=%d mode=%zux%zu px=%zux%zu, want %ux%u px=%ux%u, %s)",
+                die("display %u not ready in %.0fs (online=%d mode=%zux%zu px=%zux%zu, want %ux%u px=%ux%u, %d switches)",
                     did, READY_TIMEOUT_S, CGDisplayIsOnline(did),
                     m ? CGDisplayModeGetWidth(m) : 0, m ? CGDisplayModeGetHeight(m) : 0,
                     m ? CGDisplayModeGetPixelWidth(m) : 0, m ? CGDisplayModeGetPixelHeight(m) : 0,
-                    width, height, width * scale, height * scale, switched ? "switched" : "not switched");
+                    width, height, width * scale, height * scale, switches);
             }
         });
         dispatch_source_set_timer(poll, DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
