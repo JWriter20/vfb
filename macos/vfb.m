@@ -71,7 +71,7 @@
 // exited and logged the session out. So vfb makes one change at a time, per
 // user, and leaves a gap after each.
 #define SETTLE_S 2.0
-#define PLACEHOLDER_S 4.0  // how long a 1x1 placeholder mode may last
+#define PLACEHOLDER_S 4.0  // how long to leave a 1x1 placeholder mode before switching
 #define RESWITCH_S 3.0     // how long a switch may take before it is made again
 #define MAX_SWITCHES 4
 #define REMOVE_TIMEOUT_S 10.0
@@ -404,10 +404,11 @@ int main(int argc, char **argv) {
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + READY_TIMEOUT_S;
         __block dispatch_source_t poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                                 dispatch_get_main_queue());
-        // A reused identity can first come online in a 1x1 placeholder mode
-        // while WindowServer is still bringing it up (seen on Intel VMs). A
-        // switch made then reports success and is lost, so wait for a real
-        // mode (or PLACEHOLDER_S), and switch again if one has not taken.
+        // On Intel VMs a reused identity can come online in a 1x1 placeholder
+        // mode that never clears by itself. A switch made in its first ~0.5 s
+        // reports success and is lost (23/25 rounds); one made after
+        // PLACEHOLDER_S takes (50/50). So wait for a real mode or that long,
+        // and switch again if a switch has not taken.
         __block int switches = 0;
         __block CFAbsoluteTime online_at = 0, switched_at = 0;
         static char last[96];  // the last traced state
