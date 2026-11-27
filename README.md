@@ -9,6 +9,15 @@ One virtual display command for Linux, macOS and Windows, with Xvfb's command li
 | Needs | Xvfb installed (`apt install xvfb`) | a logged-in GUI session (a plain ssh session works) | the driver installed, run inside an interactive session |
 | Lives | as long as the process; vfb stops Xvfb when it stops, and the kernel stops Xvfb if vfb is killed | as long as the process | the monitor is attached while vfb runs and detached when it stops |
 
+## Install
+
+```
+pip install vfb          # Python: vfb.path() is the binary; `vfb` is on PATH
+npm install vfb          # Node: require("vfb").path(); `npx vfb`
+```
+
+Each carries the binary for its platform (macOS 12+ universal, Linux x86_64 and arm64, Windows x64). On Linux, install Xvfb too (`apt install xvfb`). On Windows, install the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) once, as administrator; `ci/install-vdd.ps1` does it on a machine nobody configured by hand.
+
 ## Usage
 
 ```
@@ -47,6 +56,10 @@ macos/build.sh                  # universal binary, ad-hoc signed
 cd linux && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o vfb .
 cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vfb.exe .
 ```
+
+## Release
+
+`.github/workflows/release.yml` builds the four binaries, packages them with `scripts/package.py` (reproducible wheels and npm tarballs, standard library only), and installs the packages on each OS. A tag `vX.Y.Z` also publishes them to PyPI and npm through trusted publishing.
 
 ## Tests
 
