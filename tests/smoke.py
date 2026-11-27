@@ -3,12 +3,12 @@
 
     python3 tests/smoke.py SERVER
 
-SERVER is vfb on macOS and Windows and Xvfb on Linux. Standard library only.
+SERVER is vfb (on Linux it runs Xvfb, which must be on PATH). Standard library only.
 Every check asks the OS itself (CoreGraphics, user32, the X server), not vfb.
 After each display closes:
 
-- the server process has exited, and no process with its name is left
-  beyond those that ran before the test;
+- the server process has exited, and no process with its name (or, on
+  Linux, Xvfb) is left beyond those that ran before the test;
 - the display is gone (macOS: not online; Windows: monitor detached;
   Linux: no X lock file or socket);
 - macOS: every slot lock is free, a running vfb has no leaked memory (leaks),
@@ -209,7 +209,9 @@ def processes():
         out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {NAME}"],  # nosec
                              capture_output=True, text=True).stdout
         return {int(row.split('","')[1]) for row in out.splitlines() if row.lower().startswith(f'"{NAME.lower()}"')}
-    return {int(p) for p in subprocess.run(["pgrep", "-x", NAME], capture_output=True, text=True).stdout.split()}  # nosec
+    names = [NAME, "Xvfb"] if LINUX else [NAME]  # Linux vfb runs Xvfb as its child
+    return {int(p) for n in names
+            for p in subprocess.run(["pgrep", "-x", n], capture_output=True, text=True).stdout.split()}  # nosec
 
 
 BEFORE = set() if sys.argv[1] == "--observe" else processes()  # someone else's, left alone
@@ -221,11 +223,9 @@ BEFORE = set() if sys.argv[1] == "--observe" else processes()  # someone else's,
 class Display:
     def __init__(self, w, h, scale=1):
         self.want = (w, h, w * scale, h * scale)
-        cmd = [SERVER, "-displayfd", "1", "-screen", "0", f"{w}x{h}x24"]
+        cmd = [SERVER, "-displayfd", "1", "-screen", "0", f"{w}x{h}x24", "-report", "geometry", "-eofexit"]
         if LINUX:
-            cmd += ["-nolisten", "tcp"]
-        else:
-            cmd += ["-report", "geometry", "-eofexit"]
+            cmd += ["-nolisten", "tcp"]  # an Xvfb flag, passed through
         if MAC:
             cmd += ["-scale", str(scale)]
         flags = subprocess.CREATE_NO_WINDOW if WIN else 0
@@ -241,10 +241,9 @@ class Display:
         got = observe(self.n)
         if got != self.want:
             fail(f"display {self.n}: the OS reports {got}, asked for {self.want}")
-        if not LINUX:
-            x, y, rw, rh, scale_seen = line[1:6]
-            if (int(rw), int(rh)) != (w, h) or float(scale_seen) <= 0:
-                fail(f"display {self.n}: vfb reported {line}, asked for {w}x{h}")
+        x, y, rw, rh, scale_seen = line[1:6]
+        if (int(rw), int(rh)) != (w, h) or float(scale_seen) <= 0:
+            fail(f"display {self.n}: vfb reported {line}, asked for {w}x{h}")
         if MAC:
             self.identity = identity(self.n)
         print(f"  up    display {self.n} {w}x{h}@{scale} in {self.up_s:.2f}s", flush=True)
@@ -310,7 +309,7 @@ def main():
 
     scale = 2 if MAC else 1
     print("one at a time", flush=True)
-    stops = ["eof", "term", "kill"] if MAC else ["eof"] if WIN else ["term"]
+    stops = ["eof"] if WIN else ["eof", "term", "kill"]
     for i, (w, h) in enumerate([(1280, 800), (1440, 900), (1280, 800)] * 2):
         d = Display(w, h, scale if i % 2 else 1)
         if MAC:
@@ -342,7 +341,7 @@ def main():
         if MAC:
             identities.update(d.identity for d in ds)
         for d in ds:
-            d.stop("eof" if not LINUX else "term")
+            d.stop("eof")
         check_clean("concurrent stop")
 
     if MAC:
