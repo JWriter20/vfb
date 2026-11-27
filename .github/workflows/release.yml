@@ -1,0 +1,159 @@
+# Builds the four vfb binaries, packages them for PyPI and npm
+# (scripts/package.py), and installs the packages on each OS to check they run.
+# A tag vX.Y.Z also publishes them, through trusted publishing (OIDC): no
+# tokens are stored. On pull requests everything but the publish runs.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p bin/darwin && sh macos/build.sh "$PWD/bin/darwin/vfb" && lipo -archs bin/darwin/vfb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-darwin
+          path: bin
+
+  build-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: linux/go.mod
+          cache: false
+      - name: build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd linux && GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../bin/linux-x64/vfb .)
+          (cd linux && GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../bin/linux-arm64/vfb .)
+          (cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../bin/win32-x64/vfb.exe .)
+          file bin/*/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-go
+          path: bin
+
+  package:
+    needs: [build-macos, build-go]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bin
+          merge-multiple: true
+      - name: package
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; else version=0.0.0; fi
+          chmod +x bin/*/vfb
+          python3 scripts/package.py "$version" bin dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+  # The packages install and their vfb runs, on each OS. tests/smoke.py (the
+  # test workflow) covers the displays themselves.
+  install:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, wheel: "*manylinux*x86_64*.whl"}
+          - {os: macos-latest, wheel: "*macosx*.whl"}
+          - {os: macos-15-intel, wheel: "*macosx*.whl"}
+          - {os: windows-latest, wheel: "*win_amd64.whl"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: pip
+        shell: bash
+        run: |
+          python -m venv venv
+          if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
+          "$bin/python" -m pip install -q dist/pypi/${{ matrix.wheel }}
+          "$bin/python" -c "import os, vfb; p = vfb.path(); assert os.access(p, os.X_OK), p; print(vfb.__version__, p)"
+          set +e; "$bin/vfb" -h 2> usage.txt; code=$?; set -e
+          cat usage.txt
+          [ "$code" = 2 ] && grep -q "usage: vfb" usage.txt
+      - name: npm
+        shell: bash
+        run: |
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) plat=linux-x64 ;; macOS-*) plat=darwin ;; Windows-X64) plat=win32-x64 ;;
+          esac
+          mkdir npmtest && cd npmtest && echo '{}' > package.json
+          npm install --no-save --no-audit --no-fund ../dist/npm/vfb-$plat-*.tgz ../dist/npm/vfb-[0-9]*.tgz
+          node -e 'const fs = require("fs"), p = require("vfb").path(); fs.accessSync(p, fs.constants.X_OK); console.log(p)'
+          set +e; npx --no-install vfb -h 2> usage.txt; code=$?; set -e
+          cat usage.txt
+          [ "$code" = 2 ] && grep -q "usage: vfb" usage.txt
+
+  publish-pypi:
+    if: github.ref_type == 'tag'
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi
+
+  publish-npm:
+    if: github.ref_type == 'tag'
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"  # npm >= 11.5 publishes through OIDC
+          registry-url: https://registry.npmjs.org
+      - name: publish
+        run: |
+          # The platform packages first: vfb depends on them.
+          for f in dist/npm/vfb-*-*.tgz; do npm publish "$f" --access public; done
+          npm publish dist/npm/vfb-[0-9]*.tgz --access public
