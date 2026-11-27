@@ -71,6 +71,9 @@
 // exited and logged the session out. So vfb makes one change at a time, per
 // user, and leaves a gap after each.
 #define SETTLE_S 2.0
+#define PLACEHOLDER_S 4.0  // how long to leave a 1x1 placeholder mode before switching
+#define RESWITCH_S 3.0     // how long a switch may take before it is made again
+#define MAX_SWITCHES 4
 #define REMOVE_TIMEOUT_S 10.0
 
 // Held for the life of the process: releasing it removes the display.
@@ -93,6 +96,16 @@ static void user_tmp_path(char *out, size_t size, const char *name) {
 // serial comes from a slot: the lowest one no running vfb holds, which keeps
 // the registry at one device per vfb that ever ran at the same time.
 static void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+
+// Objects that live as long as the process. Held here, not just retained, so
+// they stay reachable and `leaks` (tests/smoke.py) reports none.
+static dispatch_source_t g_sources[8];
+static void keep(dispatch_source_t s) {
+    for (int i = 0; i < 8; i++)
+        if (!g_sources[i]) { g_sources[i] = s; return; }
+    die("too many dispatch sources");
+}
+static id g_settings;
 
 #define SLOTS 256
 static unsigned claim_slot(void) {
@@ -207,6 +220,20 @@ static BOOL display_ready(CGDirectDisplayID id, unsigned w, unsigned h, unsigned
 // back in that mode, and vfb's identities are reused (see claim_slot). Switch
 // it to the mode asked for, saved as that identity's default so a run at the
 // same size next time needs no switch. Returns whether a switch was made.
+// VFB_DEBUG=1 traces how the display comes up, on stderr.
+static double g_t0;
+static BOOL g_debug;
+static void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void trace(const char *fmt, ...) {
+    if (!g_debug) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "vfb %7.3f ", CFAbsoluteTimeGetCurrent() - g_t0);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
+
 static BOOL switch_mode(CGDirectDisplayID id, unsigned w, unsigned h, unsigned scale) {
     CFDictionaryRef opts = (__bridge CFDictionaryRef)
         @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
@@ -221,16 +248,22 @@ static BOOL switch_mode(CGDirectDisplayID id, unsigned w, unsigned h, unsigned s
     }
     BOOL ok = NO;
     CGDisplayConfigRef cfg;
+    CGError err = kCGErrorFailure;
     if (pick && CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
         CGConfigureDisplayWithDisplayMode(cfg, id, pick, NULL);
-        ok = CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently) == kCGErrorSuccess;
+        err = CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
+        ok = err == kCGErrorSuccess;
     }
+    trace("switch to %ux%u@%u: %ld modes, %s, %s (%d)", w, h, scale, (long)CFArrayGetCount(modes),
+          pick ? "found" : "no such mode", ok ? "ok" : "failed", err);
     CFRelease(modes);
     return ok;
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        g_t0 = CFAbsoluteTimeGetCurrent();
+        g_debug = getenv("VFB_DEBUG") && *getenv("VFB_DEBUG") && strcmp(getenv("VFB_DEBUG"), "0");
         int displayfd = -1;
         unsigned width = 1920, height = 1080, scale = 1;
         double refresh = 60.0;
@@ -324,6 +357,7 @@ int main(int argc, char **argv) {
                                                          refreshRate:refresh]];
         settings.modes = modes;
         if (![display applySettings:settings]) die("applySettings failed");
+        g_settings = settings;
 
         g_display = display;
         CGDirectDisplayID did = display.displayID;
@@ -339,7 +373,7 @@ int main(int argc, char **argv) {
                                                          sigs[i], 0, dispatch_get_main_queue());
             dispatch_source_set_event_handler(s, ^{ exit(0); });
             dispatch_resume(s);
-            (void)CFBridgingRetain(s);
+            keep(s);
         }
 
         // Exit with the parent, like Xvfb under setpriv --pdeathsig.
@@ -350,7 +384,7 @@ int main(int argc, char **argv) {
                                                          DISPATCH_PROC_EXIT, dispatch_get_main_queue());
             dispatch_source_set_event_handler(p, ^{ exit(0); });
             dispatch_resume(p);
-            (void)CFBridgingRetain(p);
+            keep(p);
             if (getppid() != ppid) exit(0);  // parent died before the watch began
         }
 
@@ -363,20 +397,44 @@ int main(int argc, char **argv) {
                 if (read(STDIN_FILENO, buf, sizeof buf) <= 0) exit(0);
             });
             dispatch_resume(in);
-            (void)CFBridgingRetain(in);
+            keep(in);
         }
 
         // Report the display once WindowServer has it online in our mode.
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + READY_TIMEOUT_S;
         __block dispatch_source_t poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                                 dispatch_get_main_queue());
-        __block BOOL switched = NO;
+        // On Intel VMs a reused identity can come online in a 1x1 placeholder
+        // mode that never clears by itself. A switch made in its first ~0.5 s
+        // reports success and is lost (23/25 rounds); one made after
+        // PLACEHOLDER_S takes (50/50). So wait for a real mode or that long,
+        // and switch again if a switch has not taken.
+        __block int switches = 0;
+        __block CFAbsoluteTime online_at = 0, switched_at = 0;
+        static char last[96];  // the last traced state
         dispatch_source_set_event_handler(poll, ^{
-            if (!switched && CGDisplayIsOnline(did) && !display_ready(did, width, height, scale)) {
+            if (g_debug) {
+                char now[96];
+                CGDisplayModeRef dm = CGDisplayCopyDisplayMode(did);
+                snprintf(now, sizeof now, "online=%d mode=%zux%zu px=%zux%zu", CGDisplayIsOnline(did),
+                         dm ? CGDisplayModeGetWidth(dm) : 0, dm ? CGDisplayModeGetHeight(dm) : 0,
+                         dm ? CGDisplayModeGetPixelWidth(dm) : 0, dm ? CGDisplayModeGetPixelHeight(dm) : 0);
+                if (dm) CGDisplayModeRelease(dm);
+                if (strcmp(now, last)) trace("%s", strcpy(last, now));
+            }
+            CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+            if (CGDisplayIsOnline(did) && !display_ready(did, width, height, scale)) {
                 CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
                 if (m) {  // online in some other mode: the identity's last one
+                    BOOL placeholder = CGDisplayModeGetPixelWidth(m) <= 1;
                     CGDisplayModeRelease(m);
-                    switched = switch_mode(did, width, height, scale);
+                    if (!online_at) online_at = t;
+                    if ((!placeholder || t - online_at > PLACEHOLDER_S) &&
+                        (!switches || t - switched_at > RESWITCH_S) && switches < MAX_SWITCHES) {
+                        switch_mode(did, width, height, scale);
+                        switches++;
+                        switched_at = CFAbsoluteTimeGetCurrent();
+                    }
                 }
             }
             if (display_ready(did, width, height, scale)) {
@@ -397,11 +455,11 @@ int main(int argc, char **argv) {
             } else if (CFAbsoluteTimeGetCurrent() > deadline) {
                 dispatch_source_cancel(poll);
                 CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
-                die("display %u not ready in %.0fs (online=%d mode=%zux%zu px=%zux%zu, want %ux%u)",
+                die("display %u not ready in %.0fs (online=%d mode=%zux%zu px=%zux%zu, want %ux%u px=%ux%u, %d switches)",
                     did, READY_TIMEOUT_S, CGDisplayIsOnline(did),
                     m ? CGDisplayModeGetWidth(m) : 0, m ? CGDisplayModeGetHeight(m) : 0,
                     m ? CGDisplayModeGetPixelWidth(m) : 0, m ? CGDisplayModeGetPixelHeight(m) : 0,
-                    width, height);
+                    width, height, width * scale, height * scale, switches);
             }
         });
         dispatch_source_set_timer(poll, DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);

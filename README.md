@@ -45,6 +45,10 @@ macos/build.sh                  # universal binary, ad-hoc signed
 cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vfb.exe .
 ```
 
+## Tests
+
+`tests/smoke.py SERVER` (Python standard library only) opens displays one at a time and two at once, checks through the OS itself that each is up at the asked-for mode, closes them by every stop path, and checks nothing is left: no process, no display, no lock or marker, no leaked memory (macOS `leaks`), no growth in ColorSync's device registry. CI runs it on Linux (against Xvfb), macOS arm64 and x86_64, and Windows, where `ci/install-vdd.ps1` installs the driver first.
+
 ## macOS: display changes are spaced out
 
 Every display added or removed makes WindowServer re-lay out every window and colorsync re-read its device registry. So vfb:
