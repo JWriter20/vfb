@@ -155,5 +155,5 @@ jobs:
       - name: publish
         run: |
           # The platform packages first: vfb depends on them.
-          for f in dist/npm/vfb-*-*.tgz; do npm publish "$f" --access public; done
-          npm publish dist/npm/vfb-[0-9]*.tgz --access public
+          for f in ./dist/npm/vfb-*-*.tgz; do npm publish "$f" --access public; done
+          npm publish ./dist/npm/vfb-[0-9]*.tgz --access public
