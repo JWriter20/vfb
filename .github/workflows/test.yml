@@ -37,6 +37,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: sh macos/build.sh
       - run: python3 tests/smoke.py macos/vfb
+        env:
+          VFB_DEBUG: "1"  # on failure the error carries vfb's trace
 
   windows:
     runs-on: windows-latest
