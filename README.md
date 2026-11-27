@@ -1,15 +1,13 @@
 # vfb
 
-Xvfb's command line, for macOS and Windows. `vfb` adds a monitor that does not exist to the logged-in desktop and reports its number the way `Xvfb -displayfd` does. The system compositor draws it on the GPU like a real panel, with no screen plugged in.
+One virtual display command for Linux, macOS and Windows, with Xvfb's command line. On macOS and Windows `vfb` adds a monitor that does not exist to the logged-in desktop and reports its number the way `Xvfb -displayfd` does; the system compositor draws it on the GPU like a real panel, with no screen plugged in. On Linux it runs Xvfb.
 
-| | macOS | Windows |
-|---|---|---|
-| Display | `CGVirtualDisplay` (private CoreGraphics API, macOS 12+) | a monitor of the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (signed, MIT) |
-| Display number | the `CGDirectDisplayID` | the `\\.\DISPLAYn` number |
-| Needs | a logged-in GUI session (a plain ssh session works) | the driver installed, run inside an interactive session |
-| Lives | as long as the process | the monitor is attached while vfb runs and detached when it stops |
-
-Linux has Xvfb; use that.
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Display | an Xvfb server (Xvfb on PATH, or `VFB_XVFB`) | `CGVirtualDisplay` (private CoreGraphics API, macOS 12+) | a monitor of the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (signed, MIT) |
+| Display number | the X display number (`:N`) | the `CGDirectDisplayID` | the `\\.\DISPLAYn` number |
+| Needs | Xvfb installed (`apt install xvfb`) | a logged-in GUI session (a plain ssh session works) | the driver installed, run inside an interactive session |
+| Lives | as long as the process; vfb stops Xvfb when it stops, and the kernel stops Xvfb if vfb is killed | as long as the process | the monitor is attached while vfb runs and detached when it stops |
 
 ## Usage
 
@@ -28,6 +26,10 @@ vfb detach N                (Windows)
 - vfb exits with its parent unless `-noparentwatch` is given.
 - Common Xvfb flags (`-ac`, `-nolisten tcp`, `-nocursor`, `-br`, `-extension X`, `+extension X`, `-fp X`, `-dpi X`) are accepted and ignored.
 
+### Linux
+
+vfb starts Xvfb with `-displayfd` and every Xvfb flag it was given (`-nolisten tcp`, `-ac`, `+extension GLX`, ...), and handles the options Xvfb lacks: `-report`, `-eofexit`, `-noparentwatch`, and `-refresh`, `-scale`, `-gamut`, `-name`, `-match`, which are ignored. With `-report geometry` the line is `N 0 0 W H 1`. Without `-screen` the screen is 1920x1080x24, the same default as on the other systems. vfb stops Xvfb with SIGTERM, so Xvfb removes its lock file and socket, and exits with Xvfb's status if Xvfb exits on its own.
+
 ### macOS
 
 `-screen 0 1440x900 -scale 2` is a 1440x900-point HiDPI display backed by 2880x1800 pixels. The display gets the size in millimetres of a 218 ppi panel (2x) or a 109 ppi one (1x), and P3 primaries unless `-gamut srgb` is given.
@@ -42,12 +44,13 @@ Run vfb inside the interactive session whose desktop it extends (for automation,
 
 ```
 macos/build.sh                  # universal binary, ad-hoc signed
+cd linux && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o vfb .
 cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vfb.exe .
 ```
 
 ## Tests
 
-`tests/smoke.py SERVER` (Python standard library only) opens displays one at a time and two at once, checks through the OS itself that each is up at the asked-for mode, closes them by every stop path, and checks nothing is left: no process, no display, no lock or marker, no leaked memory (macOS `leaks`), no growth in ColorSync's device registry. CI runs it on Linux (against Xvfb), macOS arm64 and x86_64, and Windows, where `ci/install-vdd.ps1` installs the driver first.
+`tests/smoke.py SERVER` (Python standard library only) opens displays one at a time and two at once, checks through the OS itself that each is up at the asked-for mode, closes them by every stop path, and checks nothing is left: no process, no display, no lock or marker, no leaked memory (macOS `leaks`), no growth in ColorSync's device registry. CI runs it on Linux, macOS arm64 and x86_64, and Windows, where `ci/install-vdd.ps1` installs the driver first.
 
 ## macOS: display changes are spaced out
 

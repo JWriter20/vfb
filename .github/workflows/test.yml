@@ -17,13 +17,23 @@ concurrency:
 
 jobs:
   linux:
-    name: linux (Xvfb)
+    name: linux
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: linux/go.mod
+          cache: false
+      - name: build
+        working-directory: linux
+        run: |
+          go vet .
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o vfb .
+          CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o vfb-arm64 .  # compiles; not run
       - run: sudo apt-get update -q && sudo apt-get install -y -q xvfb x11-utils
-      - run: python3 tests/smoke.py /usr/bin/Xvfb
+      - run: python3 tests/smoke.py linux/vfb
 
   macos:
     name: macos (${{ matrix.os }})
