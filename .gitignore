@@ -1,6 +1,8 @@
-vfb
-vfb.exe
-__pycache__/
+# build outputs
+/macos/vfb
+/linux/vfb
+/windows/vfb.exe
 vfb-arm64
 /bin/
 /dist/
+__pycache__/
