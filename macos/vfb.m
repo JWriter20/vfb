@@ -16,6 +16,7 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -91,6 +92,8 @@ static void user_tmp_path(char *out, size_t size, const char *name) {
 // stale devices on 2026-11-27, where every change kept colorsync busy. So the
 // serial comes from a slot: the lowest one no running vfb holds, which keeps
 // the registry at one device per vfb that ever ran at the same time.
+static void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+
 #define SLOTS 256
 static unsigned claim_slot(void) {
     for (unsigned k = 0; k < SLOTS; k++) {
@@ -98,11 +101,13 @@ static unsigned claim_slot(void) {
         snprintf(name, sizeof name, "slot%u.lock", k);
         user_tmp_path(path, sizeof path, name);
         int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (fd < 0) continue;
+        if (fd < 0) die("cannot open %s: %s", path, strerror(errno));
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) return k;  // fd stays open: held until exit
         close(fd);
     }
-    return SLOTS + (unsigned)getpid() % 1000;  // all held: a one-off identity
+    // A one-off identity would add a ColorSync device that only root can
+    // remove, so a full house is an error, not a fallback.
+    die("all %u displays are in use (one vfb per display)", SLOTS);
 }
 
 static double now_s(void) { return CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970; }
