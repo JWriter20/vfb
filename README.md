@@ -47,4 +47,8 @@ cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o v
 
 ## macOS: display changes are spaced out
 
-Every display added or removed makes WindowServer re-lay out every window and colorsync rebuild every profile. Back-to-back changes can put colorsync into a loop that leaves WindowServer unresponsive for hours. vfb therefore serialises its changes across processes with a lock in `$TMPDIR`, leaves at least 2 s (SETTLE) between one change and the next, and waits for WindowServer's reconfiguration callback before reporting a display ready or exiting after removing it.
+Every display added or removed makes WindowServer re-lay out every window and colorsync re-read its device registry. So vfb:
+
+- makes one display change at a time per user (a lock in the user's temporary directory) and leaves at least 2 s between one change and the next;
+- on exit, waits until the display has left WindowServer's online list before the next vfb may change anything;
+- gives each display a stable identity. ColorSync keeps every display it has seen as a device for good, so a new serial per run grows that registry forever and makes every later change slower. vfb's serial comes from the lowest slot no running vfb holds, so the registry holds one device per vfb that ever ran at the same time.

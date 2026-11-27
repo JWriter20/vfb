@@ -75,10 +75,35 @@
 // Held for the life of the process: releasing it removes the display.
 static CGVirtualDisplay *g_display;
 static CGDirectDisplayID g_did;
-static volatile BOOL g_removed;  // set by the reconfiguration callback
 static int g_lockfd = -1;
-static BOOL g_waiting;      // still waiting for the display to come up
-static void (^g_check)(void);  // runs the readiness check
+
+// The per-user temporary directory, the same for every process of the user
+// whatever its environment (a LaunchAgent, ssh, a terminal).
+static void user_tmp_path(char *out, size_t size, const char *name) {
+    char dir[1024];
+    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof dir)) snprintf(dir, sizeof dir, "/tmp/");
+    snprintf(out, size, "%s%svfb-%u-%s", dir, dir[strlen(dir) - 1] == '/' ? "" : "/", getuid(), name);
+}
+
+// ColorSync registers every display identity (vendor, product, serial) it
+// sees as a device and keeps it for good, and it re-reads that registry on
+// every display change. A new serial per run grew it by one device a run: 84
+// stale devices on 2026-11-27, where every change kept colorsync busy. So the
+// serial comes from a slot: the lowest one no running vfb holds, which keeps
+// the registry at one device per vfb that ever ran at the same time.
+#define SLOTS 256
+static unsigned claim_slot(void) {
+    for (unsigned k = 0; k < SLOTS; k++) {
+        char path[1200], name[32];
+        snprintf(name, sizeof name, "slot%u.lock", k);
+        user_tmp_path(path, sizeof path, name);
+        int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) continue;
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return k;  // fd stays open: held until exit
+        close(fd);
+    }
+    return SLOTS + (unsigned)getpid() % 1000;  // all held: a one-off identity
+}
 
 static double now_s(void) { return CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970; }
 
@@ -87,9 +112,8 @@ static double now_s(void) { return CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeI
 // its removal time, so the gap after it is measured from its creation.
 static void change_begin(void) {
     if (g_lockfd < 0) {
-        const char *tmp = getenv("TMPDIR");
-        char path[1024];
-        snprintf(path, sizeof path, "%s/vfb-%u.lock", tmp && *tmp ? tmp : "/tmp", getuid());
+        char path[1200];
+        user_tmp_path(path, sizeof path, "change.lock");
         g_lockfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (g_lockfd < 0) return;  // no lock dir: carry on unserialised
     }
@@ -109,20 +133,25 @@ static void change_end(void) {
     flock(g_lockfd, LOCK_UN);
 }
 
-static void reconfigured(CGDirectDisplayID id, CGDisplayChangeSummaryFlags flags, void *_u) {
-    if (id != g_did || (flags & kCGDisplayBeginConfigurationFlag)) return;
-    if (flags & kCGDisplayRemoveFlag) g_removed = YES;
-    else if (g_waiting && g_check) g_check();
+// Is the display still in WindowServer's online list?
+static BOOL still_online(CGDirectDisplayID id) {
+    CGDirectDisplayID ids[64];
+    uint32_t n = 0;
+    if (CGGetOnlineDisplayList(64, ids, &n) != kCGErrorSuccess) return NO;
+    for (uint32_t i = 0; i < n; i++) if (ids[i] == id) return YES;
+    return NO;
 }
 
-// Remove the display on the way out and wait until WindowServer says it is
-// gone, holding the change lock so the next vfb waits for it.
+// Remove the display on the way out and wait until WindowServer has taken
+// it off its online list, holding the change lock so the next vfb waits for
+// it. This runs inside exit(), often from a main-queue handler, where no run
+// loop callback can be delivered, so it polls.
 static void remove_display(void) {
     if (!g_display) return;
     change_begin();
     g_display = nil;  // the last reference: this removes the display
-    for (double end = now_s() + REMOVE_TIMEOUT_S; !g_removed && now_s() < end;)
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    for (double end = now_s() + REMOVE_TIMEOUT_S; still_online(g_did) && now_s() < end;)
+        usleep(50 * 1000);
     change_end();
 }
 
@@ -232,7 +261,7 @@ int main(int argc, char **argv) {
         desc.sizeInMillimeters = CGSizeMake(pxw / ppi * 25.4, pxh / ppi * 25.4);
         desc.vendorID = 0x1234;
         desc.productID = 0x5678;
-        desc.serialNum = (unsigned)getpid();
+        desc.serialNum = 0x56460000u + claim_slot();  // 'VF' + slot
         if (p3) {  // Display P3, D65 white: what Apple's own panels report
             desc.redPrimary = CGPointMake(0.680, 0.320);
             desc.greenPrimary = CGPointMake(0.265, 0.690);
@@ -245,11 +274,9 @@ int main(int argc, char **argv) {
         desc.whitePoint = CGPointMake(0.3127, 0.3290);
         desc.terminationHandler = ^(id _a, CGVirtualDisplay *_d) {
             fputs("vfb: the system removed the virtual display\n", stderr);
-            g_removed = YES;
             exit(3);
         };
 
-        CGDisplayRegisterReconfigurationCallback(reconfigured, NULL);
         change_begin();  // released once the display is up, or at exit
         CGVirtualDisplay *display = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
         if (!display || !display.displayID)
@@ -306,18 +333,12 @@ int main(int argc, char **argv) {
             (void)CFBridgingRetain(in);
         }
 
-        // Report the display once WindowServer has it online in our mode. The
-        // check runs when WindowServer says our display changed, and on a slow
-        // timer in case that notice never comes, not on a tight poll: every
-        // query is a round trip to WindowServer while it is reconfiguring.
+        // Report the display once WindowServer has it online in our mode.
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + READY_TIMEOUT_S;
-        g_waiting = YES;
         __block dispatch_source_t poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                                 dispatch_get_main_queue());
-        g_check = ^{
-            if (!g_waiting) return;
+        dispatch_source_set_event_handler(poll, ^{
             if (display_ready(did, width, height)) {
-                g_waiting = NO;
                 dispatch_source_cancel(poll);
                 char line[128];
                 int n;
@@ -333,7 +354,7 @@ int main(int argc, char **argv) {
                 if (write(fd, line, (size_t)n) != n) die("could not write the display number");
                 if (displayfd >= 0 && displayfd != STDOUT_FILENO) close(displayfd);
             } else if (CFAbsoluteTimeGetCurrent() > deadline) {
-                g_waiting = NO;
+                dispatch_source_cancel(poll);
                 CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
                 die("display %u not ready in %.0fs (online=%d mode=%zux%zu px=%zux%zu, want %ux%u)",
                     did, READY_TIMEOUT_S, CGDisplayIsOnline(did),
@@ -341,14 +362,10 @@ int main(int argc, char **argv) {
                     m ? CGDisplayModeGetPixelWidth(m) : 0, m ? CGDisplayModeGetPixelHeight(m) : 0,
                     width, height);
             }
-        };
-        dispatch_source_set_timer(poll, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(poll, ^{ g_check(); });
+        });
+        dispatch_source_set_timer(poll, DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
         dispatch_resume(poll);
 
-        // The reconfiguration callback is delivered on the main run loop, so
-        // run that (it also drains the main dispatch queue).
-        CFRunLoopRun();
-        return 0;
+        dispatch_main();
     }
 }
