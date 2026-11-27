@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: sh macos/build.sh "$PWD/bin/darwin/vfb" && lipo -archs bin/darwin/vfb
+      - run: mkdir -p bin/darwin && sh macos/build.sh "$PWD/bin/darwin/vfb" && lipo -archs bin/darwin/vfb
       - uses: actions/upload-artifact@v4
         with:
           name: bin-darwin
