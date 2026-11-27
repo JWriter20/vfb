@@ -52,3 +52,4 @@ Every display added or removed makes WindowServer re-lay out every window and co
 - makes one display change at a time per user (a lock in the user's temporary directory) and leaves at least 2 s between one change and the next;
 - on exit, waits until the display has left WindowServer's online list before the next vfb may change anything;
 - gives each display a stable identity. ColorSync keeps every display it has seen as a device for good, so a new serial per run grows that registry forever and makes every later change slower. vfb's serial comes from the lowest slot no running vfb holds, so the registry holds one device per vfb that ever ran at the same time.
+- sets the mode it was asked for. macOS remembers the last mode used for each display identity (including 1x versus HiDPI), so a slot that last ran at another size comes up in that size. vfb switches it once and reports the display only when both the size in points and the size in pixels match.

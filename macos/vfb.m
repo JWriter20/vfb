@@ -186,13 +186,41 @@ static int ignored_arity(const char *a) {
     return -1;
 }
 
-// Is the display online and in the mode we asked for (in points)?
-static BOOL display_ready(CGDirectDisplayID id, unsigned w, unsigned h) {
+// Is the display online and in the mode we asked for: the size in points,
+// backed by scale x the pixels (a 1x mode of the same size does not count)?
+static BOOL display_ready(CGDirectDisplayID id, unsigned w, unsigned h, unsigned scale) {
     if (!CGDisplayIsOnline(id)) return NO;
     CGDisplayModeRef m = CGDisplayCopyDisplayMode(id);
     if (!m) return NO;
-    BOOL ok = CGDisplayModeGetWidth(m) == w && CGDisplayModeGetHeight(m) == h;
+    BOOL ok = CGDisplayModeGetWidth(m) == w && CGDisplayModeGetHeight(m) == h &&
+              CGDisplayModeGetPixelWidth(m) == w * scale;
     CGDisplayModeRelease(m);
+    return ok;
+}
+
+// WindowServer remembers the mode a display identity last had and brings it
+// back in that mode, and vfb's identities are reused (see claim_slot). Switch
+// it to the mode asked for, saved as that identity's default so a run at the
+// same size next time needs no switch. Returns whether a switch was made.
+static BOOL switch_mode(CGDirectDisplayID id, unsigned w, unsigned h, unsigned scale) {
+    CFDictionaryRef opts = (__bridge CFDictionaryRef)
+        @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(id, opts);
+    if (!modes) return NO;
+    CGDisplayModeRef pick = NULL;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes) && !pick; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (CGDisplayModeGetWidth(m) == w && CGDisplayModeGetHeight(m) == h &&
+            CGDisplayModeGetPixelWidth(m) == w * scale)
+            pick = m;
+    }
+    BOOL ok = NO;
+    CGDisplayConfigRef cfg;
+    if (pick && CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+        CGConfigureDisplayWithDisplayMode(cfg, id, pick, NULL);
+        ok = CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently) == kCGErrorSuccess;
+    }
+    CFRelease(modes);
     return ok;
 }
 
@@ -337,8 +365,16 @@ int main(int argc, char **argv) {
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + READY_TIMEOUT_S;
         __block dispatch_source_t poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                                 dispatch_get_main_queue());
+        __block BOOL switched = NO;
         dispatch_source_set_event_handler(poll, ^{
-            if (display_ready(did, width, height)) {
+            if (!switched && CGDisplayIsOnline(did) && !display_ready(did, width, height, scale)) {
+                CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
+                if (m) {  // online in some other mode: the identity's last one
+                    CGDisplayModeRelease(m);
+                    switched = switch_mode(did, width, height, scale);
+                }
+            }
+            if (display_ready(did, width, height, scale)) {
                 dispatch_source_cancel(poll);
                 char line[128];
                 int n;
