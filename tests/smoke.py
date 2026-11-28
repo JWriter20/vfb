@@ -405,10 +405,16 @@ def main():
         check_clean("the HDR display's stop")
     elif MAC:
         print("depth 30 (HDR) refused on Intel", flush=True)
-        r = subprocess.run([SERVER, "-screen", "0", "1280x800x30", "-eofexit"], stdin=subprocess.DEVNULL,  # nosec
-                           capture_output=True, text=True, timeout=WAIT_S * 3)
-        if r.returncode != 1 or "did not make display" not in r.stderr:
-            fail(f"depth 30 on Intel: exit {r.returncode}, {r.stderr.strip()!r}; want the not-HDR refusal")
+        # stdin stays open: at EOF -eofexit would stop vfb before the check.
+        p = subprocess.Popen([SERVER, "-screen", "0", "1280x800x30", "-eofexit"], stdin=subprocess.PIPE,  # nosec
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            err = p.communicate(timeout=WAIT_S * 3)[1]
+        except subprocess.TimeoutExpired:
+            p.kill()
+            fail("depth 30 on Intel: vfb kept the display up; this Mac makes HDR displays after all")
+        if p.returncode != 1 or "did not make display" not in err:
+            fail(f"depth 30 on Intel: exit {p.returncode}, {err.strip()!r}; want the not-HDR refusal")
         check_clean("the refused HDR display")
 
     # Several vfbs at once, each its own size and scale.
