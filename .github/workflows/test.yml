@@ -34,6 +34,7 @@ jobs:
           CGO_ENABLED=0 GOARCH=386 go build -trimpath -ldflags="-s -w" -o vfb-386 .  # runs on x86_64 too
           CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o vfb-arm64 .  # compiles; not run
       - run: sudo apt-get update -q && sudo apt-get install -y -q xvfb x11-utils
+      - run: python3 tests/xvfbopts.py linux/vfb
       - run: python3 tests/smoke.py linux/vfb
       - run: python3 tests/smoke.py linux/vfb-386
 
@@ -48,6 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh macos/build.sh
+      - run: python3 tests/xvfbopts.py macos/vfb
       - run: python3 tests/smoke.py macos/vfb
         env:
           VFB_DEBUG: "1"  # on failure the error carries vfb's trace
@@ -60,11 +62,6 @@ jobs:
         goarch: [amd64, 386]  # 386: 32-bit vfb on 64-bit Windows, as Camoufox i686 runs
     runs-on: windows-latest
     timeout-minutes: 15
-    env:
-      # Virtual Display Driver 25.7.23 (driver 11.30.4.434), pinned by hash.
-      VDD_TAG: "25.7.23"
-      VDD_ZIP: VirtualDisplayDriver-x86.Driver.Only.zip
-      VDD_SHA256: e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -76,27 +73,9 @@ jobs:
         env:
           GOARCH: ${{ matrix.goarch }}
         run: go build -trimpath -ldflags="-s -w" -o vfb.exe .
-      - name: install the Virtual Display Driver
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download $env:VDD_TAG -R VirtualDrivers/Virtual-Display-Driver -p $env:VDD_ZIP -D $env:RUNNER_TEMP
-          $zip = Join-Path $env:RUNNER_TEMP $env:VDD_ZIP
-          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-          if ($got -ne $env:VDD_SHA256) { throw "$env:VDD_ZIP sha256 $got, want $env:VDD_SHA256" }
-          ./ci/install-vdd.ps1 -Zip $zip -Count 2
-      - name: wait for its monitors, start detached
-        shell: pwsh
-        run: |
-          $end = (Get-Date).AddSeconds(60)
-          while (@(./windows/vfb.exe list).Count -lt 2) {
-            if ((Get-Date) -gt $end) { ./windows/vfb.exe list; throw "the driver's 2 monitors did not appear" }
-            Start-Sleep -Milliseconds 500
-          }
-          ./windows/vfb.exe list | ForEach-Object {
-            $n, $use, $state = $_ -split "`t"
-            if ($state -ne 'detached') { ./windows/vfb.exe detach $n }
-          }
-          ./windows/vfb.exe list
+      # What a user runs once (npm's install runs it): it downloads the
+      # pinned driver, installs it, sets its modes, and starts its monitors
+      # detached. The runner is an administrator, so no prompt.
+      - run: ./windows/vfb.exe setup -count 3
+      - run: python tests/xvfbopts.py windows/vfb.exe
       - run: python tests/smoke.py windows/vfb.exe

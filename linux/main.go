@@ -3,18 +3,22 @@
 // vfb for Linux: Xvfb with vfb's command line, so one command line starts a
 // virtual display on Linux, macOS and Windows.
 //
-//	vfb [:N] [-displayfd FD] [-screen 0 WxH[xD]] [-refresh HZ]
-//	    [-report geometry] [-eofexit] [-noparentwatch] [Xvfb flags]
+//	vfb [:N] [-screen S WxH[xD]]... [-refresh HZ] [-displayfd FD]
+//	    [-report geometry] [-eofexit] [-noparentwatch] [any Xvfb option]
 //
-// vfb starts Xvfb (VFB_XVFB, else Xvfb on PATH) with every Xvfb flag it was
-// given, waits until Xvfb reports its display number, and reports it the way
-// the other vfbs do. The options only vfb has are handled here and not passed
-// on: -report, -eofexit, -noparentwatch, -refresh (Xvfb has no refresh rate)
-// and the macOS and Windows options (-scale, -gamut, -name, -match), which
-// are accepted and ignored so one command line works everywhere.
+// vfb starts Xvfb (VFB_XVFB, else Xvfb on PATH) with every Xvfb option it was
+// given (xvfbopts.go knows them all), waits until Xvfb reports its display
+// number, and reports it the way the other vfbs do. The options only vfb has
+// are handled here: -refresh becomes Xvfb's -fakescreenfps, and the macOS and
+// Windows ones (-scale, -gamut, -name, -match) are accepted and dropped so
+// one command line works everywhere.
 //
-// With -report geometry the line is "N 0 0 W H 1": an X screen is its own
-// desktop at the origin, and X has no backing scale.
+// vfb prints its screens on one line, "N N.1 ...", the DISPLAY of each (one
+// "N" with +xinerama, which joins them into one). With -report geometry it
+// prints a line per screen, "N 0 0 W H 1" (screen 0) and "N.S 0 0 W H 1":
+// an X screen is its own desktop at the origin, and X has no backing scale.
+// Under +xinerama the screens sit side by side on screen N, so each line is
+// "N X 0 W H 1" with its offset.
 //
 // vfb stops Xvfb with SIGTERM, so Xvfb removes its lock file and socket, and
 // exits with Xvfb: on SIGTERM, SIGINT or SIGHUP, when stdin closes
@@ -31,6 +35,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -45,23 +50,38 @@ func die(code int, format string, a ...any) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: vfb [:N] [-displayfd FD] [-screen 0 WxH[xD]] [-refresh HZ]\n           [-report geometry] [-eofexit] [-noparentwatch] [Xvfb flags]")
+	fmt.Fprintln(os.Stderr, "usage: vfb [:N] [-screen S WxH[xD]]... [-refresh HZ] [-displayfd FD]\n           [-report geometry] [-eofexit] [-noparentwatch] [any Xvfb option]")
 	os.Exit(2)
 }
 
-// Options vfb has and Xvfb does not, and how many values each takes: dropped.
+// Options vfb has and Xvfb does not, and how many values each takes.
 var ours = map[string]int{
 	"-refresh": 1, "-scale": 1, "-gamut": 1, "-name": 1, "-match": 1,
+	"-report": 1, "-eofexit": 0, "-noparentwatch": 0,
 }
 
-// Xvfb options that take a value, so that value is not read as an option.
-var xvfbValue = map[string]int{
-	"-nolisten": 1, "-listen": 1, "-extension": 1, "+extension": 1, "-fp": 1, "-dpi": 1,
-	"-fbdir": 1, "-shmem": 0, "-auth": 1, "-pixdepths": -1, "-depth": 1, "-cc": 1,
-	"-fakescreenfps": 1, "-co": 1, "-s": 1, "-t": 1, "-f": 1, "-to": 1, "-maxclients": 1,
-	"-linebias": 1, "-blackpixel": 1, "-whitepixel": 1, "-seat": 1, "-logfile": 1, "-verbose": 1,
-	"-ld": 1, "-lf": 1, "-ls": 1, "-x": 1, "-dumbSched": 0, "-schedInterval": 1, "-a": 1,
-	"-render": 1, "-p": 1, "-c": 0, "-r": 0,
+// installHint is the command that installs Xvfb on this distribution.
+func installHint() string {
+	b, _ := os.ReadFile("/etc/os-release")
+	ids := ""
+	for _, l := range strings.Split(string(b), "\n") {
+		if k, v, ok := strings.Cut(l, "="); ok && (k == "ID" || k == "ID_LIKE") {
+			ids += " " + strings.Trim(v, `"'`)
+		}
+	}
+	for _, h := range []struct{ id, cmd string }{
+		{"debian", "sudo apt install xvfb"}, {"ubuntu", "sudo apt install xvfb"},
+		{"fedora", "sudo dnf install xorg-x11-server-Xvfb"}, {"rhel", "sudo dnf install xorg-x11-server-Xvfb"},
+		{"arch", "sudo pacman -S xorg-server-xvfb"}, {"alpine", "sudo apk add xvfb"},
+		{"suse", "sudo zypper install xorg-x11-server-Xvfb"}, {"nixos", "nix-env -iA nixos.xvfb"},
+	} {
+		for _, id := range strings.Fields(ids) {
+			if id == h.id || strings.HasPrefix(id, h.id) {
+				return h.cmd
+			}
+		}
+	}
+	return "install your distribution's Xvfb package"
 }
 
 // Xvfb's path: VFB_XVFB, else Xvfb on PATH.
@@ -71,7 +91,7 @@ func xvfbPath() string {
 	}
 	p, err := exec.LookPath("Xvfb")
 	if err != nil {
-		die(1, "Xvfb not found on PATH (install it, e.g. apt install xvfb, or set VFB_XVFB)")
+		die(1, "Xvfb is not installed (%s), or set VFB_XVFB to its path", installHint())
 	}
 	return p
 }
@@ -83,78 +103,134 @@ func main() {
 
 	args := os.Args[1:]
 	displayfd := 1
-	geometry, eofexit, parentwatch := false, false, true
-	width, height := 1920, 1080
-	hasScreen := false
-	var pass []string
+	geometry, eofexit, parentwatch, xinerama := false, false, true, false
+	refresh, fakefps := "", false
+	type scr struct{ n, w, h int }
+	var screens []scr
+	var pass, ignored []string
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		next := func() string {
-			if i+1 >= len(args) {
-				usage()
-			}
-			i++
-			return args[i]
+		if a == "-h" || a == "-help" || a == "--help" {
+			usage()
 		}
-		switch {
-		case a == "-displayfd":
-			fd, err := strconv.Atoi(next())
+		if a == "-I" { // Xvfb ignores everything after it; so does vfb
+			ignored = args[i:] // goes last, after what vfb adds
+			break
+		}
+		n, isX := xvfbArity(args, i)
+		if !isX {
+			var ok bool
+			if n, ok = ours[a]; !ok {
+				if len(a) > 1 && a[0] == ':' {
+					pass = append(pass, a)
+					continue
+				}
+				die(2, "unknown option '%s'", a)
+			}
+		}
+		if i+n >= len(args) {
+			die(2, "%s needs %d value(s)", a, n)
+		}
+		v := args[i+1 : i+1+n]
+		i += n
+		switch a {
+		case "-displayfd":
+			fd, err := strconv.Atoi(v[0])
 			if err != nil || fd < 0 {
 				die(2, "-displayfd takes a file descriptor")
 			}
 			displayfd = fd
-		case a == "-report":
-			if next() != "geometry" {
+			continue
+		case "-report":
+			if v[0] != "geometry" {
 				die(2, "-report takes 'geometry'")
 			}
 			geometry = true
-		case a == "-eofexit":
+		case "-eofexit":
 			eofexit = true
-		case a == "-noparentwatch":
+		case "-noparentwatch":
 			parentwatch = false
-		case a == "-h" || a == "-help" || a == "--help":
-			usage()
-		case a == "-screen":
-			scr, g := next(), next()
-			if scr == "0" {
-				d := strings.Split(strings.ToLower(g), "x")
-				w, e1 := 0, error(nil)
-				h, e2 := 0, error(nil)
-				if len(d) >= 2 {
-					w, e1 = strconv.Atoi(d[0])
-					h, e2 = strconv.Atoi(d[1])
-				}
-				if len(d) < 2 || e1 != nil || e2 != nil || w <= 0 || h <= 0 {
-					die(2, "bad -screen geometry (want WxH or WxHxD)")
-				}
-				width, height, hasScreen = w, h, true
-				if len(d) == 2 {
-					g += "x24" // Xvfb's own default depth is 24 too; say it
-				}
+		case "-refresh":
+			if f, err := strconv.ParseFloat(v[0], 64); err != nil || f <= 0 {
+				die(2, "-refresh must be a positive number")
 			}
-			pass = append(pass, a, scr, g)
-		default:
-			if n, ok := ours[a]; ok {
-				for ; n > 0; n-- {
-					next()
-				}
-				continue
+			refresh = v[0]
+		case "-screen":
+			sn, err := strconv.Atoi(v[0])
+			w, h, d, ok := screenGeometry(v[1])
+			if err != nil || sn < 0 {
+				die(2, "bad screen number %q", v[0])
 			}
-			pass = append(pass, a)
-			n := xvfbValue[a]
-			if n < 0 { // takes values up to the next option
-				for i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !strings.HasPrefix(args[i+1], "+") {
-					pass = append(pass, next())
-				}
+			if !ok {
+				die(2, "bad -screen geometry %q (want WxH or WxHxD)", v[1])
 			}
-			for ; n > 0; n-- {
-				pass = append(pass, next())
+			g := v[1]
+			if d == 0 {
+				g += "x24" // Xvfb's own default depth is 24 too; say it
+			}
+			screens = append(screens, scr{sn, w, h})
+			pass = append(pass, a, v[0], g)
+			continue
+		}
+		if !isX {
+			continue // vfb's own
+		}
+		switch a {
+		case "-fakescreenfps":
+			fakefps = true
+		case "+xinerama":
+			xinerama = true
+		case "-xinerama":
+			xinerama = false
+		}
+		pass = append(pass, a)
+		pass = append(pass, v...)
+	}
+	if refresh != "" && !fakefps {
+		pass = append(pass, "-fakescreenfps", refresh)
+	}
+	has0 := false
+	for _, s := range screens {
+		has0 = has0 || s.n == 0
+	}
+	if !has0 {
+		w, h, _, _ := screenGeometry(defaultScreen)
+		screens = append(screens, scr{0, w, h})
+		pass = append(pass, "-screen", "0", defaultScreen)
+	}
+	pass = append(pass, ignored...)
+	sort.Slice(screens, func(i, j int) bool { return screens[i].n < screens[j].n })
+	report := func(n string) string {
+		var names, lines []string
+		x := 0
+		for _, s := range screens {
+			name := n
+			if !xinerama && s.n != 0 {
+				name = n + "." + strconv.Itoa(s.n)
+			}
+			if !xinerama || s.n == 0 {
+				names = append(names, name)
+			}
+			if xinerama {
+				lines = append(lines, fmt.Sprintf("%s %d 0 %d %d 1", n, x, s.w, s.h))
+				x += s.w
+			} else {
+				lines = append(lines, fmt.Sprintf("%s 0 0 %d %d 1", name, s.w, s.h))
 			}
 		}
+		if geometry {
+			return strings.Join(lines, "\n") + "\n"
+		}
+		return strings.Join(names, " ") + "\n"
 	}
-	if !hasScreen {
-		pass = append(pass, "-screen", "0", defaultScreen)
+	if os.Getenv("VFB_DRYRUN") != "" {
+		fmt.Printf("Xvfb %s\n", strings.Join(pass, " "))
+		for _, s := range screens {
+			fmt.Printf("screen %d %dx%d\n", s.n, s.w, s.h)
+		}
+		fmt.Print(report("N"))
+		return
 	}
 
 	out := os.NewFile(uintptr(displayfd), "displayfd")
@@ -245,11 +321,7 @@ func main() {
 			if _, err := strconv.Atoi(n); err != nil {
 				die(1, "Xvfb reported %q as its display number", n)
 			}
-			line := n + "\n"
-			if geometry {
-				line = fmt.Sprintf("%s 0 0 %d %d 1\n", n, width, height)
-			}
-			if _, err := io.WriteString(out, line); err != nil {
+			if _, err := io.WriteString(out, report(n)); err != nil {
 				shutdown(1)
 			}
 			if displayfd != 1 && displayfd != 2 {

@@ -37,7 +37,7 @@ SERVER = os.path.abspath(sys.argv[1])
 MAC, WIN, LINUX = sys.platform == "darwin", sys.platform == "win32", sys.platform.startswith("linux")
 NAME = os.path.basename(SERVER)
 WAIT_S = 15  # longest any single step may take
-CONCURRENT = 2  # the Windows CI driver is set up with a pool of 2
+CONCURRENT = 2  # vfb processes at once; on Windows the pool needs CONCURRENT + 1
 
 
 def fail(msg):
@@ -182,24 +182,42 @@ elif WIN:
                 out[int(dd.DeviceName.rsplit("DISPLAY", 1)[1])] = bool(dd.StateFlags & 1)
             i += 1
 
-    def observe(n):
-        if not virtual_monitors().get(n):
-            return None
+    def _mode(n):
         dm = _DevMode(dmSize=ctypes.sizeof(_DevMode))
         if not _user32.EnumDisplaySettingsW(rf"\\.\DISPLAY{n}", -1, ctypes.byref(dm)):
             return None
-        return (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmPelsWidth, dm.dmPelsHeight)
+        return dm
+
+    def observe(n):
+        if not virtual_monitors().get(n):
+            return None
+        dm = _mode(n)
+        return dm and (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmPelsWidth, dm.dmPelsHeight)
+
+    _user32.MonitorFromPoint.restype = ctypes.c_void_p
+    _user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+
+    def os_scale(n):
+        """The scale Windows gives monitor n: its effective DPI / 96."""
+        dm = _mode(n)
+        pt = wintypes.POINT(dm.dmPositionX + dm.dmPelsWidth // 2, dm.dmPositionY + dm.dmPelsHeight // 2)
+        dx, dy = wintypes.UINT(), wintypes.UINT()
+        ctypes.WinDLL("shcore").GetDpiForMonitor(ctypes.c_void_p(_user32.MonitorFromPoint(pt, 0)), 0,
+                                                 ctypes.byref(dx), ctypes.byref(dy))
+        return dx.value / 96
 
     MARKERS = os.path.join(os.environ.get("LOCALAPPDATA", ""), "vfb")
 
 else:
 
     def observe(n):
-        r = subprocess.run(["xdpyinfo", "-display", f":{n}"], capture_output=True, text=True)  # nosec
+        """n is "N" or "N.S" (screen S of display N)."""
+        disp, _, scr = str(n).partition(".")
+        r = subprocess.run(["xdpyinfo", "-display", f":{disp}"], capture_output=True, text=True)  # nosec
         if r.returncode:
             return None
-        m = re.search(r"dimensions:\s+(\d+)x(\d+) pixels", r.stdout)
-        w, h = int(m[1]), int(m[2])
+        dims = re.findall(r"dimensions:\s+(\d+)x(\d+) pixels", r.stdout)
+        w, h = map(int, dims[int(scr or 0)])
         return (w, h, w, h)
 
 
@@ -221,32 +239,48 @@ BEFORE = set() if sys.argv[1] == "--observe" else processes()  # someone else's,
 
 
 class Display:
-    def __init__(self, w, h, scale=1):
-        self.want = (w, h, w * scale, h * scale)
-        cmd = [SERVER, "-displayfd", "1", "-screen", "0", f"{w}x{h}x24", "-report", "geometry", "-eofexit"]
+    """One vfb with a screen per (w, h) in sizes, all at one scale."""
+
+    def __init__(self, *sizes, scale=1):
+        sizes = sizes or ((1280, 800),)
+        cmd = [SERVER, "-displayfd", "1", "-report", "geometry", "-eofexit"]
+        for i, (w, h) in enumerate(sizes):
+            cmd += ["-screen", str(i), f"{w}x{h}x24"]
         if LINUX:
             cmd += ["-nolisten", "tcp"]  # an Xvfb flag, passed through
-        if MAC:
+        else:
             cmd += ["-scale", str(scale)]
         flags = subprocess.CREATE_NO_WINDOW if WIN else 0
         t0 = time.monotonic()
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,  # nosec
                                      creationflags=flags)
-        line = self.proc.stdout.readline().decode().split()
-        if not line:
+        lines = [self.proc.stdout.readline().decode().split() for _ in sizes]
+        if not all(lines):
             self.proc.kill()
             fail(f"{' '.join(cmd)}: no display ({self.proc.wait()}): {self.proc.stderr.read().decode().strip()}")
-        self.n = int(line[0])
         self.up_s = time.monotonic() - t0
-        got = observe(self.n)
-        if got != self.want:
-            fail(f"display {self.n}: the OS reports {got}, asked for {self.want}")
-        x, y, rw, rh, scale_seen = line[1:6]
-        if (int(rw), int(rh)) != (w, h) or float(scale_seen) <= 0:
-            fail(f"display {self.n}: vfb reported {line}, asked for {w}x{h}")
+        # Linux names screen S of display N "N.S"; elsewhere each is its own display.
+        self.ns = [line[0] if LINUX else int(line[0]) for line in lines]
+        self.n = self.ns[0]
+        if len(set(self.ns)) != len(sizes):
+            fail(f"vfb reported {lines}: the screens share a display")
+        os_scale_ = 1 if LINUX else scale  # Linux vfb reports 1: X has no backing scale
+        for n, line, (w, h) in zip(self.ns, lines, sizes):
+            want = (w, h, w * (scale if MAC else 1), h * (scale if MAC else 1))
+            got = observe(n)
+            if got != want:
+                fail(f"display {n}: the OS reports {got}, asked for {want}")
+            x, y, rw, rh, scale_seen = line[1:6]
+            # macOS reports points, Windows and Linux pixels; the size asked for either way.
+            if (int(rw), int(rh)) != (w, h) or float(scale_seen) != os_scale_:
+                fail(f"display {n}: vfb reported {line}, asked for {w}x{h} at scale {os_scale_}")
+            if WIN and os_scale(n) != scale:
+                fail(f"display {n}: Windows gives it scale {os_scale(n)}, asked for {scale}")
         if MAC:
-            self.identity = identity(self.n)
-        print(f"  up    display {self.n} {w}x{h}@{scale} in {self.up_s:.2f}s", flush=True)
+            self.identities = [identity(n) for n in self.ns]
+            self.identity = self.identities[0]
+        what = " + ".join(f"{w}x{h}" for w, h in sizes)
+        print(f"  up    display {' '.join(map(str, self.ns))} {what} @{scale} in {self.up_s:.2f}s", flush=True)
 
     def stop(self, how):
         t0 = time.monotonic()
@@ -271,11 +305,12 @@ class Display:
                 fail(f"display {self.n}: monitor detached itself after a kill; the stale path went untested")
             print(f"  kill  display {self.n}: left attached (stale), as designed", flush=True)
             return
-        until(f"display {self.n} gone after {how}", lambda: observe(self.n) is None)
+        for n in self.ns:
+            until(f"display {n} gone after {how}", lambda n=n: observe(n) is None)
         if LINUX:
             for p in (f"/tmp/.X{self.n}-lock", f"/tmp/.X11-unix/X{self.n}"):
                 until(f"{p} removed after {how}", lambda p=p: not os.path.exists(p))
-        print(f"  down  display {self.n} by {how} in {time.monotonic() - t0:.2f}s", flush=True)
+        print(f"  down  display {' '.join(map(str, self.ns))} by {how} in {time.monotonic() - t0:.2f}s", flush=True)
 
 
 def check_clean(after):
@@ -300,18 +335,18 @@ def main():
     print(f"{NAME} on {sys.platform}", flush=True)
     if WIN:
         pool = virtual_monitors()
-        if len(pool) < CONCURRENT:
-            fail(f"the driver has {len(pool)} monitor(s); this test needs {CONCURRENT}")
+        if len(pool) < CONCURRENT + 1:
+            fail(f"the driver has {len(pool)} monitor(s); this test needs {CONCURRENT + 1} (vfb setup -count N)")
         if any(pool.values()):
             fail(f"virtual monitors attached before the test ({pool}); detach them first (vfb detach N)")
     devices_before = colorsync_displays() if MAC else 0
     identities = set()
 
-    scale = 2 if MAC else 1
+    scale = 2 if MAC else 1.25 if WIN else 1
     print("one at a time", flush=True)
     stops = ["eof"] if WIN else ["eof", "term", "kill"]
     for i, (w, h) in enumerate([(1280, 800), (1440, 900), (1280, 800)] * 2):
-        d = Display(w, h, scale if i % 2 else 1)
+        d = Display((w, h), scale=scale if i % 2 else 1)
         if MAC:
             identities.add(d.identity)
             if i == 0:
@@ -325,17 +360,27 @@ def main():
 
     if WIN:
         print("killed vfb, then the next one cleans up", flush=True)
-        d = Display(1280, 800)
+        d = Display()
         d.stop("kill")
-        d2 = Display(1280, 800)
+        d2 = Display()
         if d2.n != d.n:
             fail(f"after a kill the next vfb took display {d2.n}, not the stale {d.n}")
         d2.stop("eof")
         check_clean("the stale monitor's cleanup")
 
-    print(f"{CONCURRENT} at once", flush=True)
+    # Xvfb's -screen 0 ... -screen 1 ...: one vfb, two screens of their own sizes.
+    print("two screens in one vfb", flush=True)
+    d = Display((1280, 800), (1440, 900))
+    if MAC:
+        identities.update(d.identities)
+    d.stop("eof")
+    check_clean("the two-screen stop")
+
+    # Several vfbs at once, each its own size and scale.
+    print(f"{CONCURRENT} at once, different sizes and scales", flush=True)
     for _ in range(2):
-        ds = [Display(1280, 800) for _ in range(CONCURRENT)]
+        ds = [Display(size, scale=sc) for size, sc in list(zip([(1280, 800), (1440, 900), (1680, 1050)],
+                                                               [1, scale, 1]))[:CONCURRENT]]
         if len({d.n for d in ds}) != CONCURRENT:
             fail(f"concurrent displays share a number: {[d.n for d in ds]}")
         if MAC:
