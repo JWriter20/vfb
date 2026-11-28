@@ -409,7 +409,8 @@ def main():
         p = subprocess.Popen([SERVER, "-screen", "0", "1280x800x30", "-eofexit"], stdin=subprocess.PIPE,  # nosec
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         try:
-            err = p.communicate(timeout=WAIT_S * 3)[1]
+            p.wait(WAIT_S * 3)  # not communicate(), which closes stdin
+            err = p.stderr.read()
         except subprocess.TimeoutExpired:
             p.kill()
             fail("depth 30 on Intel: vfb kept the display up; this Mac makes HDR displays after all")
