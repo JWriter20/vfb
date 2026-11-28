@@ -23,7 +23,8 @@
 // transfer function, so macOS gives it extended dynamic range), which is
 // what browsers report as 30 on a Mac: Chrome gives screen.colorDepth 30
 // only on an HDR display, and matches (dynamic-range: high) there; Firefox
-// gives 30 on either. :N is ignored: macOS assigns the
+// gives 30 on either. Apple silicon makes the HDR display; the Intel Mac
+// tested did not, and vfb then exits rather than report 24. :N is ignored: macOS assigns the
 // display IDs. -I ignores the rest of the command line, as in Xvfb.
 
 #import <AppKit/AppKit.h>

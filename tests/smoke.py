@@ -25,6 +25,7 @@ import ast
 import ctypes
 import glob
 import os
+import platform
 import re
 import signal
 import subprocess  # nosec
@@ -395,12 +396,20 @@ def main():
     check_clean("the two-screen stop")
 
     # macOS depth 30: an HDR display, which is what browsers report as 30.
-    if MAC:
+    # Intel Macs (the CI VM at least) never make a virtual display HDR: vfb must say so and exit.
+    if MAC and platform.machine() == "arm64":
         print("depth 30 (HDR)", flush=True)
         d = Display((1280, 800), depth=30)
         identities.add(d.identity)
         d.stop("eof")
         check_clean("the HDR display's stop")
+    elif MAC:
+        print("depth 30 (HDR) refused on Intel", flush=True)
+        r = subprocess.run([SERVER, "-screen", "0", "1280x800x30", "-eofexit"], stdin=subprocess.DEVNULL,  # nosec
+                           capture_output=True, text=True, timeout=WAIT_S * 3)
+        if r.returncode != 1 or "did not make display" not in r.stderr:
+            fail(f"depth 30 on Intel: exit {r.returncode}, {r.stderr.strip()!r}; want the not-HDR refusal")
+        check_clean("the refused HDR display")
 
     # Several vfbs at once, each its own size and scale.
     print(f"{CONCURRENT} at once, different sizes and scales", flush=True)
