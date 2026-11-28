@@ -8,7 +8,9 @@ const PACKAGES = {
   "darwin-x64": "vfb-darwin",
   "linux-x64": "vfb-linux-x64",
   "linux-arm64": "vfb-linux-arm64",
+  "linux-ia32": "vfb-linux-ia32",
   "win32-x64": "vfb-win32-x64",
+  "win32-ia32": "vfb-win32-ia32",
 };
 
 function binaryPath() {

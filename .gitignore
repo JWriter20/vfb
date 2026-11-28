@@ -3,6 +3,7 @@
 /linux/vfb
 /windows/vfb.exe
 vfb-arm64
+vfb-386
 /bin/
 /dist/
 __pycache__/
