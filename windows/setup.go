@@ -462,8 +462,17 @@ func elevatedSetup(args []string) int {
 	}
 	ps = append(ps, "-Url", vddURL, "-Sha256", vddSHA256, "-Work", dir,
 		"-Modes", modes, "-Owned", own, "-OwnedFile", ownedFile)
-	cmd := exec.Command("powershell.exe", append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+	// Windows PowerShell by full path (this runs as administrator), and
+	// without PSModulePath: run from PowerShell 7, it inherits 7's, and then
+	// cannot load its own built-in modules (Get-FileHash, Expand-Archive).
+	exe := filepath.Join(os.Getenv("SystemRoot"), `System32\WindowsPowerShell\v1.0\powershell.exe`)
+	cmd := exec.Command(exe, append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
 		"-File", script}, ps...)...)
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(e), "PSMODULEPATH=") {
+			cmd.Env = append(cmd.Env, e)
+		}
+	}
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintln(out, "vfb setup:", err)
