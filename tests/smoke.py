@@ -25,6 +25,7 @@ import ast
 import ctypes
 import glob
 import os
+import platform
 import re
 import signal
 import subprocess  # nosec
@@ -235,17 +236,31 @@ def processes():
 BEFORE = set() if sys.argv[1] == "--observe" else processes()  # someone else's, left alone
 
 
+def edr(n):
+    """macOS: display n's HDR headroom as AppKit gives it (1 = SDR), from a fresh process."""
+    js = ('ObjC.import("AppKit"); var o = []; var s = $.NSScreen.screens;'
+          'for (var i = 0; i < s.count; i++) { var x = s.objectAtIndex(i);'
+          'o.push(x.deviceDescription.objectForKey("NSScreenNumber").js + " " +'
+          'x.maximumPotentialExtendedDynamicRangeColorComponentValue) } o.join("\\n")')
+    out = subprocess.run(["osascript", "-l", "JavaScript", "-e", js], capture_output=True, text=True).stdout  # nosec
+    for row in out.strip().splitlines():
+        k, v = row.split()
+        if int(k) == n:
+            return float(v)
+    fail(f"display {n}: AppKit does not list it: {out.strip()}")
+
+
 # ---- one display ----
 
 
 class Display:
     """One vfb with a screen per (w, h) in sizes, all at one scale."""
 
-    def __init__(self, *sizes, scale=1):
+    def __init__(self, *sizes, scale=1, depth=24):
         sizes = sizes or ((1280, 800),)
         cmd = [SERVER, "-displayfd", "1", "-report", "geometry", "-eofexit"]
         for i, (w, h) in enumerate(sizes):
-            cmd += ["-screen", str(i), f"{w}x{h}x24"]
+            cmd += ["-screen", str(i), f"{w}x{h}x{depth}"]
         if LINUX:
             cmd += ["-nolisten", "tcp"]  # an Xvfb flag, passed through
         else:
@@ -277,6 +292,10 @@ class Display:
             if WIN and os_scale(n) != scale:
                 fail(f"display {n}: Windows gives it scale {os_scale(n)}, asked for {scale}")
         if MAC:
+            for n in self.ns:
+                hdr = edr(n) > 1
+                if hdr != (depth == 30):
+                    fail(f"display {n}: macOS gives it HDR={hdr}, asked for depth {depth}")
             self.identities = [identity(n) for n in self.ns]
             self.identity = self.identities[0]
         what = " + ".join(f"{w}x{h}" for w, h in sizes)
@@ -375,6 +394,29 @@ def main():
         identities.update(d.identities)
     d.stop("eof")
     check_clean("the two-screen stop")
+
+    # macOS depth 30: an HDR display, which is what browsers report as 30.
+    # Intel Macs (the CI VM at least) never make a virtual display HDR: vfb must say so and exit.
+    if MAC and platform.machine() == "arm64":
+        print("depth 30 (HDR)", flush=True)
+        d = Display((1280, 800), depth=30)
+        identities.add(d.identity)
+        d.stop("eof")
+        check_clean("the HDR display's stop")
+    elif MAC:
+        print("depth 30 (HDR) refused on Intel", flush=True)
+        # stdin stays open: at EOF -eofexit would stop vfb before the check.
+        p = subprocess.Popen([SERVER, "-screen", "0", "1280x800x30", "-eofexit"], stdin=subprocess.PIPE,  # nosec
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            p.wait(WAIT_S * 3)  # not communicate(), which closes stdin
+            err = p.stderr.read()
+        except subprocess.TimeoutExpired:
+            p.kill()
+            fail("depth 30 on Intel: vfb kept the display up; this Mac makes HDR displays after all")
+        if p.returncode != 1 or "did not make display" not in err:
+            fail(f"depth 30 on Intel: exit {p.returncode}, {err.strip()!r}; want the not-HDR refusal")
+        check_clean("the refused HDR display")
 
     # Several vfbs at once, each its own size and scale.
     print(f"{CONCURRENT} at once, different sizes and scales", flush=True)

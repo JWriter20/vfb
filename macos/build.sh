@@ -5,6 +5,6 @@ cd "$(dirname "$0")"
 out=${1:-vfb}
 clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter \
   -arch arm64 -arch x86_64 -mmacosx-version-min=12.0 \
-  -framework Foundation -framework CoreGraphics \
+  -framework AppKit -framework CoreGraphics \
   vfb.m -o "$out"
 codesign -s - -f "$out"
