@@ -6,7 +6,7 @@ One virtual display command for Linux, macOS and Windows, with Xvfb's command li
 |---|---|---|---|
 | Display | an Xvfb server (Xvfb on PATH, or `VFB_XVFB`) | `CGVirtualDisplay` (private CoreGraphics API, macOS 12+) | a monitor of the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (signed, MIT) |
 | Display number | the X display number (`:N`) | the `CGDirectDisplayID` | the `\\.\DISPLAYn` number |
-| Needs | Xvfb installed (`apt install xvfb`) | a logged-in GUI session (a plain ssh session works) | the driver installed, run inside an interactive session |
+| Needs | Xvfb installed (`apt install xvfb`) | a logged-in GUI session (a plain ssh session works) | the driver, which `vfb setup` installs (npm's install runs it); run inside an interactive session |
 | Lives | as long as the process; vfb stops Xvfb when it stops, and the kernel stops Xvfb if vfb is killed | as long as the process | the monitor is attached while vfb runs and detached when it stops |
 
 ## Install
@@ -16,24 +16,29 @@ pip install vfb          # Python: vfb.path() is the binary; `vfb` is on PATH
 npm install @jwriter20/vfb   # Node: require("@jwriter20/vfb").path(); `npx vfb`
 ```
 
-Each carries the binary for its platform (macOS 12+ universal, Linux x86_64, arm64 and i686, Windows x64 and x86: every platform Camoufox ships). On Linux, install Xvfb too (`apt install xvfb`). On Windows, install the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) once, as administrator; `ci/install-vdd.ps1` does it on a machine nobody configured by hand.
+Each carries the binary for its platform (macOS 12+ universal, Linux x86_64, arm64 and i686, Windows x64 and x86: every platform Camoufox ships). On Linux, install Xvfb too (`apt install xvfb`). On Windows, vfb needs the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver); `vfb setup` installs it, and `npm install` runs that for you (Windows asks for an administrator once; `VFB_NO_SETUP=1` skips it). With pip, or if that was skipped, the first `vfb` that needs the driver runs it, or run `vfb setup` yourself.
 
 ## Usage
 
 ```
-vfb [:N] [-displayfd FD] [-screen 0 WxH[xD]] [-refresh HZ]
+vfb [:N] [-displayfd FD] [-screen S WxH[xD]]... [-refresh HZ] [-dpi DPI]
     [-report geometry] [-eofexit] [-noparentwatch]
-    macOS only:   [-scale 1|2] [-gamut p3|srgb] [-name NAME]
-    Windows only: [-match ID]
-vfb list [-match ID]        (Windows)
-vfb detach N                (Windows)
+    [any other Xvfb option]
+    macOS:   [-scale 1|2] [-gamut p3|srgb] [-name NAME]
+    Windows: [-scale S] [-match ID]
+vfb setup [-count N] [-mode WxH[@HZ]]...   (Windows)
+vfb list [-match ID]                       (Windows)
+vfb detach N                               (Windows)
 ```
+
+- Every option of Xvfb's command line is accepted with its values, so a command line written for Xvfb runs unchanged (`tests/xvfbopts.py` checks all 91, from one option table the three builds share). The ones a virtual monitor can honour take effect; the rest are accepted and ignored. `-I` ends the options, as in Xvfb.
+- `-screen` can be given more than once, one display per screen, all held by the one vfb; the first line of output names each display number, in screen order. To give displays different refresh rates or scales, run one vfb per display: any number can run at once.
 
 - `-displayfd FD` writes the display number and a newline to FD once the display is up at the asked-for mode. Without it the number goes to stdout. On Windows only `1` (stdout) is supported, since a child inherits no other descriptor.
 - `-report geometry` makes the line `N X Y W H SCALE`: where the display sits on the desktop (points on macOS, pixels on Windows) and its scale: the backing scale on macOS, the system's display scaling (effective DPI / 96) on Windows. A browser window that fills the display is W x H CSS pixels on macOS and W/SCALE x H/SCALE on Windows.
 - `-eofexit` stops vfb when its stdin closes. This is the graceful stop on Windows, where a console-less child gets no signal; it lets vfb detach the monitor it attached. A launcher that holds vfb's stdin also stops vfb if the launcher dies.
 - vfb exits with its parent unless `-noparentwatch` is given.
-- Common Xvfb flags (`-ac`, `-nolisten tcp`, `-nocursor`, `-br`, `-extension X`, `+extension X`, `-fp X`, `-dpi X`) are accepted and ignored.
+- `-dpi` is the panel's pixels per inch on macOS (its size in millimetres follows) and a scale of DPI / 96 on Windows.
 
 ### Linux
 
@@ -41,11 +46,15 @@ vfb starts Xvfb with `-displayfd` and every Xvfb flag it was given (`-nolisten t
 
 ### macOS
 
-`-screen 0 1440x900 -scale 2` is a 1440x900-point HiDPI display backed by 2880x1800 pixels. The display gets the size in millimetres of a 218 ppi panel (2x) or a 109 ppi one (1x), and P3 primaries unless `-gamut srgb` is given.
+`-screen 0 1440x900 -scale 2` is a 1440x900-point HiDPI display backed by 2880x1800 pixels. The display gets the size in millimetres of a 218 ppi panel (2x) or a 109 ppi one (1x), or of `-dpi`, and P3 primaries unless `-gamut srgb` is given. Virtual displays are always 24-bit (8 bits per channel), so a `-screen` depth other than 24 is an error. With several `-screen`s vfb runs one child process per display, since a process holds one virtual display reliably, and stops them all together.
 
 ### Windows
 
-The driver's monitors are a fixed pool, set by `count` in `C:\VirtualDisplayDriver\vdd_settings.xml`. vfb claims a free one with a session-local mutex (`Local\vfb-DISPLAYn`), attaches it to the right of the rightmost monitor, sets the mode, and detaches it on exit. A mode has to be listed in the driver's `resolutions` first; vfb names the available ones when it is not. `vfb list` shows the pool. A killed vfb cannot detach its monitor; it leaves a marker in `%LOCALAPPDATA%\vfb`, `vfb list` shows that monitor as `stale`, and the next vfb to claim it detaches it when it stops. `vfb detach N` detaches one by hand.
+The driver's monitors are a fixed pool, set by `count` in `C:\VirtualDisplayDriver\vdd_settings.xml`. vfb claims a free one with a session-local mutex (`Local\vfb-DISPLAYn`), attaches it to the right of the rightmost monitor, sets the mode and scale (`-scale` or `-dpi`, as Windows' display scaling), and detaches it on exit. `vfb list` shows the pool.
+
+`vfb setup` downloads the driver release vfb was tested with (pinned by SHA-256), installs it, and writes the monitor count and mode list into its settings, keeping the backup of the old file next to it. The driver fails every monitor once its settings come to more than 100 modes, counting every size at its own rate and again at each global refresh rate, so setup removes the global rates and lists each mode once: the sizes real devices report most (Windows, macOS and Linux), at 60 Hz, plus the common high-refresh monitors (1920x1080 and 2560x1440 at 75 to 240 Hz, 3440x1440, 3840x2160 and 1920x1200 at 120 and 144). Your own entries in the file stay. A size or rate not in the list makes vfb run setup again with it added (`vfb setup -mode WxH@HZ` adds one ahead of time); 8 places are kept free for those, and the entries setup added are listed in `vfb_modes.txt` beside the settings, so it knows which it may drop. Setup asks for an administrator once, and restarts the driver only when the settings changed.
+
+After the driver restarts, Windows can bring its monitors up cloned onto your own display, or switched off; vfb finds them in that state, separates them from your display, and leaves them detached. A killed vfb cannot detach its monitor; it leaves a marker in `%LOCALAPPDATA%\vfb`, `vfb list` shows that monitor as `stale`, and the next vfb to claim it detaches it when it stops. `vfb detach N` detaches one by hand.
 
 Run vfb inside the interactive session whose desktop it extends (for automation, a scheduled task with `LogonType Interactive`); from a service or ssh session it finds no monitors.
 
@@ -63,7 +72,7 @@ cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o v
 
 ## Tests
 
-`tests/smoke.py SERVER` (Python standard library only) opens displays one at a time and two at once, checks through the OS itself that each is up at the asked-for mode, closes them by every stop path, and checks nothing is left: no process, no display, no lock or marker, no leaked memory (macOS `leaks`), no growth in ColorSync's device registry. CI runs it on Linux (x86_64 and 32-bit builds), macOS arm64 and x86_64, and Windows (x64 and 32-bit builds), where `ci/install-vdd.ps1` installs the driver first.
+`tests/smoke.py SERVER` (Python standard library only) opens displays one at a time and two at once, checks through the OS itself that each is up at the asked-for mode, closes them by every stop path, and checks nothing is left: no process, no display, no lock or marker, no leaked memory (macOS `leaks`), no growth in ColorSync's device registry. CI runs it on Linux (x86_64 and 32-bit builds), macOS arm64 and x86_64, and Windows (x64 and 32-bit builds), where `vfb setup` installs the driver first. CI also runs `tests/xvfbopts.py` on each.
 
 ## macOS: display changes are spaced out
 

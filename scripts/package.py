@@ -150,10 +150,12 @@ def npm_platform(version, bindir, plat, pkg, os_, cpu, out):
 def npm_main(version, out):
     meta = {"name": NPM_MAIN, **common(version), "description": SUMMARY, "keywords": KEYWORDS,
             "main": "index.js", "types": "index.d.ts", "bin": {"vfb": "bin/vfb.js"},
-            "files": ["index.js", "index.d.ts", "bin"], "engines": {"node": ">=16"},
+            "scripts": {"postinstall": "node install.js"},
+            "files": ["index.js", "index.d.ts", "install.js", "bin"], "engines": {"node": ">=16"},
             "optionalDependencies": {p[2]: version for p in PLATFORMS}}
     files = [("package.json", (json.dumps(meta, indent=2) + "\n").encode(), 0o644),
              ("index.js", read("npm/vfb/index.js"), 0o644), ("index.d.ts", read("npm/vfb/index.d.ts"), 0o644),
+             ("install.js", read("npm/vfb/install.js"), 0o644),
              ("bin/vfb.js", read("npm/vfb/bin/vfb.js"), 0o755), ("README.md", read("README.md"), 0o644),
              ("LICENSE", read("LICENSE"), 0o644)]
     return tgz(os.path.join(out, f"vfb-{version}.tgz"), files)

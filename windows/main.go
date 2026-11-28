@@ -5,30 +5,39 @@
 // Driver whose monitors Windows composites on the real GPU.
 //
 // The driver cannot add or remove one monitor at a time (its monitor count is
-// global and changing it reloads the device), so its monitors are a pool set
-// up once (scripts/install-windows.ps1). Each vfb process claims a free one
-// with a session-local mutex, which Windows releases when the process dies,
-// sets the requested mode, reports the display number and waits.
+// global and changing it restarts the device), so its monitors are a pool
+// that `vfb setup` installs once (setup.go). Each screen a vfb asks for
+// claims a free one with a session-local mutex, which Windows releases when
+// the process dies; vfb sets its mode and scale, reports it and waits. Any
+// number of vfb processes run at once, each with its own sizes and scales.
 //
-//	vfb [:N] [-displayfd 1] [-screen 0 WxH[xD]] [-refresh HZ] [-match ID]
-//	    [-report geometry] [-eofexit] [-noparentwatch] [Xvfb flags, ignored]
+//	vfb [:N] [-screen S WxH[xD]]... [-dpi DPI | -scale S] [-refresh HZ]
+//	    [-displayfd 1] [-report geometry] [-match ID] [-eofexit]
+//	    [-noparentwatch] [any other Xvfb option, accepted and ignored]
+//	vfb setup [-count N] [-mode WxH[@HZ]]...
 //	vfb list
 //	vfb detach N
 //
 // The display number is N of \\.\DISPLAYN, the GDI device name a client
-// matches against its monitors. With -report geometry the line is
-// "N X Y W H SCALE": the monitor's rectangle on the desktop in pixels and
-// the scale Windows gives it (its effective DPI / 96, e.g. 2 at 200%), so a
-// window that fills it is W/SCALE x H/SCALE in the browser's CSS pixels.
+// matches against its monitors; :N asks for that one. vfb prints the numbers
+// of its screens on one line. With -report geometry it prints one line per
+// screen, "N X Y W H SCALE": the monitor's rectangle on the desktop in pixels
+// and its scale (effective DPI / 96), so a window that fills it is
+// W/SCALE x H/SCALE in the browser's CSS pixels.
 //
-// A vfb that is killed (TerminateProcess) cannot detach its monitor. It
+// Scale is a Windows step (1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3, ... 5; the
+// largest falls with the resolution); -dpi 144 is -scale 1.5. vfb sets
+// scale 1 when none is given, since Windows otherwise picks one per monitor.
+// Depth 24 and 32 are both 32 bits per pixel on Windows.
+//
+// A vfb that is killed (TerminateProcess) cannot detach its monitors. It
 // leaves a marker, %LOCALAPPDATA%\vfb\DISPLAYn.attached, so the next vfb to
 // claim that monitor knows the attach was vfb's and detaches it when it is
 // done; a pool monitor someone attached by hand has no marker and stays.
 //
 // -eofexit stops vfb when its stdin closes. That is the graceful stop on
 // Windows, where a console-less child gets no signal, and it lets vfb detach
-// a monitor it attached; TerminateProcess cannot.
+// the monitors it attached; TerminateProcess cannot.
 package main
 
 import (
@@ -60,6 +69,7 @@ var (
 
 const (
 	displayAttachedToDesktop = 0x1
+	displayPrimaryDevice     = 0x4
 	enumCurrentSettings      = 0xFFFFFFFF
 
 	dmPosition         = 0x20
@@ -131,6 +141,7 @@ type display struct {
 	number   int
 	monitor  string // monitor device ID, e.g. MONITOR\MTT1337\{...}
 	attached bool
+	primary  bool // carries the taskbar: the user's desktop, never vfb's
 	current  devMode
 }
 
@@ -181,6 +192,7 @@ func displays() []display {
 		d := display{
 			name:     syscall.UTF16ToString(dd.DeviceName[:]),
 			attached: dd.StateFlags&displayAttachedToDesktop != 0,
+			primary:  dd.StateFlags&displayPrimaryDevice != 0,
 		}
 		d.number, _ = strconv.Atoi(strings.TrimPrefix(d.name, `\\.\DISPLAY`))
 		var mon displayDevice
@@ -200,7 +212,7 @@ func displays() []display {
 func virtual(match string) []display {
 	var out []display
 	for _, d := range displays() {
-		if d.monitor != "" && strings.Contains(strings.ToUpper(d.monitor), strings.ToUpper(match)) {
+		if d.monitor != "" && !d.primary && strings.Contains(strings.ToUpper(d.monitor), strings.ToUpper(match)) {
 			out = append(out, d)
 		}
 	}
@@ -222,6 +234,17 @@ func claim(d display) bool {
 	return true // the handle stays open for the life of the process
 }
 
+// free counts the displays in pool no vfb has claimed.
+func free(pool []display) int {
+	n := 0
+	for _, d := range pool {
+		if !claimed(d) {
+			n++
+		}
+	}
+	return n
+}
+
 func claimed(d display) bool {
 	h, _, err := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(utf16(`Local\vfb-DISPLAY`+strconv.Itoa(d.number)))))
 	if h != 0 {
@@ -231,35 +254,38 @@ func claimed(d display) bool {
 	return ok && errno == errorAlreadyExists
 }
 
-func setMode(d display, width, height, refresh uint32, all []display) {
-	have := modes(d.name)
-	found := false
+// hasMode says whether the display offers WxH (at refresh, unless 0).
+func hasMode(name string, width, height, refresh uint32) bool {
+	for _, m := range modes(name) {
+		if m.PelsWidth == width && m.PelsHeight == height && (refresh == 0 || m.DisplayFrequency == refresh) {
+			return true
+		}
+	}
+	return false
+}
+
+func modeList(name string) string {
 	var avail []string
-	for _, m := range have {
+	seen := map[string]bool{}
+	for _, m := range modes(name) {
 		s := fmt.Sprintf("%dx%d@%d", m.PelsWidth, m.PelsHeight, m.DisplayFrequency)
-		if len(avail) == 0 || avail[len(avail)-1] != s {
+		if !seen[s] {
+			seen[s] = true
 			avail = append(avail, s)
 		}
-		if m.PelsWidth == width && m.PelsHeight == height && (refresh == 0 || m.DisplayFrequency == refresh) {
-			found = true
-		}
 	}
-	if !found {
-		want := fmt.Sprintf("%dx%d", width, height)
-		if refresh != 0 {
-			want += fmt.Sprintf("@%d", refresh)
-		}
-		die(1, "%s has no %s mode; add it to the driver's vdd_settings.xml (available: %s)",
-			d.name, want, strings.Join(avail, ", "))
-	}
+	return strings.Join(avail, ", ")
+}
 
+func setMode(d display, sc screen, all []display) {
 	dm := d.current
 	dm.Size = uint16(unsafe.Sizeof(dm))
 	dm.DriverExtra = 0
-	dm.PelsWidth, dm.PelsHeight = width, height
-	dm.Fields = dmPelsWidth | dmPelsHeight | dmPosition
-	if refresh != 0 {
-		dm.DisplayFrequency = refresh
+	dm.PelsWidth, dm.PelsHeight = uint32(sc.w), uint32(sc.h)
+	dm.BitsPerPel = 32
+	dm.Fields = dmPelsWidth | dmPelsHeight | dmPosition | dmBitsPerPel
+	if sc.refresh != 0 {
+		dm.DisplayFrequency = uint32(sc.refresh)
 		dm.Fields |= dmDisplayFrequency
 	}
 	if !d.attached {
@@ -334,12 +360,14 @@ func detach(name string) {
 	procChangeDisplaySettingsW.Call(0, 0, 0, 0, 0)
 }
 
-// cleanup runs before a normal exit: by signal or when the parent exits.
-// A killed vfb cannot run it; the next vfb re-attaches the monitor anyway.
-var cleanup = func() {}
+// cleanups run before a normal exit: by signal or when the parent exits.
+// A killed vfb cannot run them; the markers let the next vfb finish the job.
+var cleanups []func()
 
 func exit(code int) {
-	cleanup()
+	for _, c := range cleanups {
+		c()
+	}
 	os.Exit(code)
 }
 
@@ -378,174 +406,314 @@ func watchParent() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: vfb [:N] [-displayfd 1] [-screen 0 WxH[xD]] [-refresh HZ] [-match ID]\n           [-report geometry] [-eofexit] [-noparentwatch]\n       vfb list [-match ID]\n       vfb detach N")
+	fmt.Fprintln(os.Stderr, `usage: vfb [:N] [-screen S WxH[xD]]... [-dpi DPI | -scale S] [-refresh HZ]
+           [-displayfd 1] [-report geometry] [-match ID] [-eofexit] [-noparentwatch]
+           [other Xvfb options, accepted and ignored]
+       vfb setup [-count N] [-mode WxH[@HZ]]...
+       vfb list [-match ID]
+       vfb detach N`)
 	os.Exit(2)
 }
 
-// Xvfb flags we accept and ignore, and how many values each takes.
-var ignored = map[string]int{
-	"-ac": 0, "-nocursor": 0, "-br": 0, "-wr": 0, "-noreset": 0, "-nolock": 0, "-terminate": 0, "-quiet": 0,
-	"-nolisten": 1, "-listen": 1, "-extension": 1, "+extension": 1, "-fp": 1, "-dpi": 1, "-fbdir": 1,
-	"-shmem": 1, "-auth": 1, "-pixdepths": 1, "-depth": 1, "-cc": 1, "-fakescreenfps": 1,
-	// macOS-only options, so one command line works on both.
-	"-scale": 1, "-gamut": 1, "-name": 1,
+type screen struct {
+	n, w, h, depth, refresh int
+}
+
+type config struct {
+	display  int // :N, or -1
+	screens  []screen
+	scale    float64
+	refresh  int
+	match    string
+	fd       int
+	geometry bool
+	eofexit  bool
+	parent   bool
+}
+
+// Options vfb has that Xvfb does not; the macOS-only ones are accepted so
+// one command line works everywhere.
+var vfbOpts = map[string]int{"-refresh": 1, "-scale": 1, "-match": 1, "-report": 1, "-eofexit": 0,
+	"-noparentwatch": 0, "-gamut": 1, "-name": 1}
+
+func parse(args []string) config {
+	c := config{display: -1, match: defaultMatch, parent: true, fd: -1}
+	seen := map[int]bool{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		n, isX := xvfbArity(args, i)
+		if !isX {
+			var ok bool
+			if n, ok = vfbOpts[a]; !ok {
+				switch {
+				case a == "-I":
+					return c.defaults() // Xvfb: ignore the rest of the command line
+				case a == "-h" || a == "-help" || a == "--help":
+					usage()
+				case len(a) > 1 && a[0] == ':':
+					d, err := strconv.Atoi(a[1:])
+					if err != nil || d < 0 {
+						die(2, "bad display %q", a)
+					}
+					c.display = d
+					continue
+				}
+				die(2, "unknown option '%s'", a)
+			}
+		}
+		if i+n >= len(args) {
+			die(2, "%s needs %d value(s)", a, n)
+		}
+		v := args[i+1 : i+1+n]
+		i += n
+		switch a {
+		case "-screen":
+			sn, err := strconv.Atoi(v[0])
+			if err != nil || sn < 0 {
+				die(2, "bad screen number %q", v[0])
+			}
+			w, h, d, ok := screenGeometry(v[1])
+			if !ok {
+				die(2, "bad -screen geometry %q (want WxH or WxHxD)", v[1])
+			}
+			if d == 0 {
+				d = 24
+			}
+			if d != 24 && d != 32 {
+				die(2, "depth %d: Windows displays are 32 bits per pixel, so vfb takes depth 24 or 32", d)
+			}
+			if seen[sn] {
+				die(2, "screen %d given twice", sn)
+			}
+			seen[sn] = true
+			c.screens = append(c.screens, screen{n: sn, w: w, h: h, depth: d})
+		case "-dpi":
+			f, err := strconv.ParseFloat(v[0], 64)
+			if err != nil || f <= 0 {
+				die(2, "-dpi must be a positive number")
+			}
+			c.scale = f / 96
+		case "-scale":
+			f, err := strconv.ParseFloat(v[0], 64)
+			if err != nil || f <= 0 {
+				die(2, "-scale must be a positive number")
+			}
+			c.scale = f
+		case "-refresh", "-fakescreenfps":
+			f, err := strconv.ParseFloat(v[0], 64)
+			if err != nil || f <= 0 {
+				die(2, "%s must be a positive number", a)
+			}
+			c.refresh = int(f + 0.5)
+		case "-match":
+			c.match = v[0]
+		case "-report":
+			if v[0] != "geometry" {
+				die(2, "-report takes 'geometry'")
+			}
+			c.geometry = true
+		case "-displayfd":
+			fd, err := strconv.Atoi(v[0])
+			if err != nil || fd != 1 {
+				die(2, "-displayfd: only 1 (stdout) is supported on Windows")
+			}
+			c.fd = fd
+		case "-eofexit":
+			c.eofexit = true
+		case "-noparentwatch":
+			c.parent = false
+		}
+	}
+	return c.defaults()
+}
+
+func (c config) defaults() config {
+	if len(c.screens) == 0 {
+		c.screens = []screen{{n: 0, w: 1920, h: 1080, depth: 24}}
+	}
+	sort.Slice(c.screens, func(i, j int) bool { return c.screens[i].n < c.screens[j].n })
+	if c.refresh == 0 {
+		c.refresh = 60 // what a real monitor runs at; the driver would pick its first mode
+	}
+	for i := range c.screens {
+		c.screens[i].refresh = c.refresh
+	}
+	if c.scale == 0 {
+		c.scale = 1
+	}
+	ok := false
+	for _, p := range scaleSteps {
+		ok = ok || p == percent(c.scale)
+	}
+	if !ok {
+		die(2, "Windows has no %s scale (it has %s; -dpi is 96 x scale)", fmtScale(c.scale), scaleList(len(scaleSteps)-1))
+	}
+	return c
+}
+
+func (sc screen) mode() mode { return mode{sc.w, sc.h, sc.refresh} }
+
+// missingModes are the screens' modes the driver does not offer.
+func missingModes(pool []display, c config) []mode {
+	var out []mode
+	for _, sc := range c.screens {
+		if !hasMode(pool[0].name, uint32(sc.w), uint32(sc.h), uint32(sc.refresh)) {
+			out = append(out, sc.mode())
+		}
+	}
+	return out
+}
+
+func listPool(match string) {
+	for _, d := range virtual(match) {
+		state := "detached"
+		if d.attached {
+			state = fmt.Sprintf("%dx%d@%d at %d,%d", d.current.PelsWidth, d.current.PelsHeight,
+				d.current.DisplayFrequency, d.current.PositionX, d.current.PositionY)
+		}
+		use := "free"
+		if claimed(d) {
+			use = "claimed"
+		} else if d.attached && hasMarker(d.number) {
+			use = "stale" // a killed vfb left it attached; the next vfb detaches it
+		}
+		fmt.Printf("%d\t%s\t%s\t%s\n", d.number, use, state, d.monitor)
+	}
 }
 
 func main() {
 	// Physical pixels everywhere, and the real DPI of each monitor.
 	procSetDpiAwarenessContext.Call(dpiAwarePerMonitorV2)
 	args := os.Args[1:]
-	match := defaultMatch
-	if len(args) == 2 && args[0] == "detach" {
-		n, err := strconv.Atoi(strings.TrimPrefix(args[1], ":"))
-		if err != nil {
-			usage()
-		}
-		detach(`\\.\DISPLAY` + strconv.Itoa(n))
-		os.Remove(marker(n))
-		return
-	}
-	list := len(args) > 0 && args[0] == "list"
-	if list {
-		args = args[1:]
-	}
-	var width, height, refresh uint32 = 1920, 1080, 0
-	parentwatch := true
-	geometry, eofexit := false, false
-
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		next := func() string {
-			if i+1 >= len(args) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "detach":
+			if len(args) != 2 {
 				usage()
 			}
-			i++
-			return args[i]
-		}
-		switch {
-		case strings.HasPrefix(a, ":"):
-			// Xvfb's display number; ours is whichever pool monitor is free.
-		case a == "-displayfd":
-			if fd, err := strconv.Atoi(next()); err != nil || fd != 1 {
-				die(2, "-displayfd: only 1 (stdout) is supported on Windows")
+			n, err := strconv.Atoi(strings.TrimPrefix(args[1], ":"))
+			if err != nil {
+				usage()
 			}
-		case a == "-screen":
-			next()
-			g := strings.Split(strings.ToLower(next()), "x")
-			if len(g) < 2 {
-				die(2, "bad -screen geometry (want WxH or WxHxD)")
-			}
-			w, e1 := strconv.Atoi(g[0])
-			h, e2 := strconv.Atoi(g[1])
-			if e1 != nil || e2 != nil || w <= 0 || h <= 0 {
-				die(2, "bad -screen geometry (want WxH or WxHxD)")
-			}
-			width, height = uint32(w), uint32(h)
-		case a == "-refresh":
-			f, err := strconv.ParseFloat(next(), 64)
-			if err != nil || f <= 0 {
-				die(2, "-refresh must be a positive number")
-			}
-			refresh = uint32(f + 0.5)
-		case a == "-match":
-			match = next()
-		case a == "-report":
-			if next() != "geometry" {
-				die(2, "-report takes 'geometry'")
-			}
-			geometry = true
-		case a == "-eofexit":
-			eofexit = true
-		case a == "-noparentwatch":
-			parentwatch = false
-		case a == "-h" || a == "-help" || a == "--help":
-			usage()
-		default:
-			n, ok := ignored[a]
-			if !ok {
-				die(2, "unknown option '%s'", a)
-			}
-			for ; n > 0; n-- {
-				next()
-			}
+			detach(`\\.\DISPLAY` + strconv.Itoa(n))
+			os.Remove(marker(n))
+			return
+		case "setup":
+			setupCmd(args[1:])
+			return
+		case "list":
+			c := parse(args[1:])
+			listPool(c.match)
+			return
 		}
 	}
-
-	pool := virtual(match)
-	if list {
-		for _, d := range pool {
-			state := "detached"
-			if d.attached {
-				state = fmt.Sprintf("%dx%d@%d at %d,%d", d.current.PelsWidth, d.current.PelsHeight,
-					d.current.DisplayFrequency, d.current.PositionX, d.current.PositionY)
-			}
-			use := "free"
-			if claimed(d) {
-				use = "claimed"
-			} else if d.attached && hasMarker(d.number) {
-				use = "stale" // a killed vfb left it attached; the next vfb detaches it
-			}
-			fmt.Printf("%d\t%s\t%s\t%s\n", d.number, use, state, d.monitor)
+	c := parse(args)
+	if os.Getenv("VFB_DRYRUN") != "" {
+		for _, sc := range c.screens {
+			fmt.Printf("screen %d %dx%dx%d refresh %d scale %s\n", sc.n, sc.w, sc.h, sc.depth, sc.refresh, fmtScale(c.scale))
 		}
 		return
 	}
+
+	pool := virtual(c.match)
+	if free(pool) < len(c.screens) && wakeTargets(c.match, len(c.screens)-free(pool)) {
+		pool = virtual(c.match)
+	}
+	if len(pool) == 0 && c.match == defaultMatch {
+		// First run: install the driver (one administrator prompt).
+		var want []mode
+		for _, sc := range c.screens {
+			want = append(want, sc.mode())
+		}
+		if autoSetup(max(defaultPool, len(c.screens)), want) {
+			pool = virtual(c.match)
+		}
+	}
 	if len(pool) == 0 {
-		die(1, "no virtual monitors matching %q; install the Virtual Display Driver (scripts/install-windows.ps1)", match)
+		die(1, "no virtual monitors matching %q; run `vfb setup` to install the Virtual Display Driver", c.match)
+	}
+	if miss := missingModes(pool, c); len(miss) > 0 && c.match == defaultMatch {
+		if autoSetup(len(pool), miss) {
+			pool = virtual(c.match)
+			miss = missingModes(pool, c)
+		}
+		if len(miss) > 0 {
+			die(1, "the driver has no %s mode; run `vfb setup -mode %s` with no vfb display open (available: %s)",
+				miss[0], miss[0], modeList(pool[0].name))
+		}
 	}
 
-	if parentwatch {
+	if c.parent {
 		watchParent()
 	}
-	var mine *display
+
+	// Claim one monitor per screen; :N takes \\.\DISPLAYN for the first.
+	mine := make([]display, 0, len(c.screens))
+	if c.display >= 0 {
+		found := false
+		for _, d := range pool {
+			if d.number == c.display {
+				found = true
+				if !claim(d) {
+					die(1, "display :%d is in use by another vfb", c.display)
+				}
+				mine = append(mine, d)
+			}
+		}
+		if !found {
+			die(1, "\\\\.\\DISPLAY%d is not one of the driver's monitors (`vfb list` shows them)", c.display)
+		}
+	}
 	for i := range pool {
-		if claim(pool[i]) {
-			mine = &pool[i]
+		if len(mine) == len(c.screens) {
 			break
 		}
-	}
-	if mine == nil {
-		die(1, "all %d virtual monitors are in use; raise <monitors><count> in vdd_settings.xml", len(pool))
-	}
-
-	// Ours to detach at exit if we attach it, or if a vfb that was killed
-	// attached it and left the marker.
-	if !mine.attached || hasMarker(mine.number) {
-		markAttached(mine.number)
-		name, n := mine.name, mine.number
-		cleanup = func() {
-			detach(name)
-			os.Remove(marker(n))
+		if pool[i].number != c.display && claim(pool[i]) {
+			mine = append(mine, pool[i])
 		}
 	}
-	setMode(*mine, width, height, refresh, displays())
+	if len(mine) < len(c.screens) {
+		die(1, "%d of the %d virtual monitors are free, and this vfb needs %d; run `vfb setup -count %d` "+
+			"with no vfb display open", len(mine), len(pool), len(c.screens), len(pool)+len(c.screens))
+	}
 
-	if eofexit {
+	for k, sc := range c.screens {
+		d := mine[k]
+		// Ours to detach at exit if we attach it, or if a vfb that was
+		// killed attached it and left the marker.
+		if !d.attached || hasMarker(d.number) {
+			markAttached(d.number)
+			name, n := d.name, d.number
+			cleanups = append(cleanups, func() {
+				detach(name)
+				os.Remove(marker(n))
+			})
+		}
+		setMode(d, sc, displays())
+		mine[k] = waitMode(d.name, sc)
+	}
+	if c.eofexit {
 		go func() {
 			io.Copy(io.Discard, os.Stdin)
 			exit(0)
 		}()
 	}
 
-	deadline := time.Now().Add(readyTimeout)
-	var dm devMode
-	for {
-		var ok bool
-		dm, ok = currentMode(mine.name)
-		if ok && dm.PelsWidth == width && dm.PelsHeight == height && (refresh == 0 || dm.DisplayFrequency == refresh) {
-			break
+	var nums, lines []string
+	for _, d := range mine {
+		dm := d.current
+		x, y := dm.PositionX+int32(dm.PelsWidth/2), dm.PositionY+int32(dm.PelsHeight/2)
+		if err := setScale(d, c.scale, x, y); err != nil {
+			die(1, "%v", err)
 		}
-		if time.Now().After(deadline) {
-			die(1, "%s not in %dx%d after %s (now %dx%d@%d)", mine.name, width, height, readyTimeout,
-				dm.PelsWidth, dm.PelsHeight, dm.DisplayFrequency)
-		}
-		time.Sleep(50 * time.Millisecond)
+		nums = append(nums, strconv.Itoa(d.number))
+		lines = append(lines, fmt.Sprintf("%d %d %d %d %d %s", d.number, dm.PositionX, dm.PositionY, dm.PelsWidth,
+			dm.PelsHeight, fmtScale(scaleAt(x, y))))
 	}
-	if geometry {
-		scale := scaleAt(dm.PositionX+int32(dm.PelsWidth/2), dm.PositionY+int32(dm.PelsHeight/2))
-		fmt.Printf("%d %d %d %d %d %s\n", mine.number, dm.PositionX, dm.PositionY, dm.PelsWidth, dm.PelsHeight,
-			strconv.FormatFloat(scale, 'f', -1, 64))
+	if c.geometry {
+		fmt.Println(strings.Join(lines, "\n"))
 	} else {
-		fmt.Printf("%d\n", mine.number)
+		fmt.Println(strings.Join(nums, " "))
 	}
 	os.Stdout.Sync()
 
@@ -553,4 +721,25 @@ func main() {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
 	exit(0)
+}
+
+// waitMode waits until a display is in the screen's mode and returns it.
+func waitMode(name string, sc screen) display {
+	deadline := time.Now().Add(readyTimeout)
+	for {
+		dm, ok := currentMode(name)
+		if ok && int(dm.PelsWidth) == sc.w && int(dm.PelsHeight) == sc.h &&
+			(sc.refresh == 0 || int(dm.DisplayFrequency) == sc.refresh) {
+			for _, d := range displays() {
+				if d.name == name {
+					return d
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			die(1, "%s not in %dx%d after %s (now %dx%d@%d)", name, sc.w, sc.h, readyTimeout,
+				dm.PelsWidth, dm.PelsHeight, dm.DisplayFrequency)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
