@@ -18,11 +18,15 @@
 //
 // -dpi is the panel's pixel density (it sets the display's physical size;
 // Apple panels are ~218 at 2x and ~109 at 1x, the defaults). -fakescreenfps
-// is -refresh. A depth in -screen is checked against the display's real one
-// (macOS picks it; 24 on these displays). :N is ignored: macOS assigns the
+// is -refresh. The depth in -screen is 24 or 30. Virtual displays always
+// scan out 8 bits per channel; 30 makes an HDR display instead (an HDR
+// transfer function, so macOS gives it extended dynamic range), which is
+// what browsers report as 30 on a Mac: Chrome gives screen.colorDepth 30
+// only on an HDR display, and matches (dynamic-range: high) there; Firefox
+// gives 30 on either. :N is ignored: macOS assigns the
 // display IDs. -I ignores the rest of the command line, as in Xvfb.
 
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -60,6 +64,11 @@
 - (instancetype)initWithWidth:(unsigned int)width
                        height:(unsigned int)height
                   refreshRate:(double)refreshRate;
+// transferFunction 1 is HDR (EDR headroom); 0 is SDR, as the plain init.
+- (instancetype)initWithWidth:(unsigned int)width
+                       height:(unsigned int)height
+                  refreshRate:(double)refreshRate
+             transferFunction:(unsigned int)transferFunction;
 @end
 
 @interface CGVirtualDisplaySettings : NSObject
@@ -351,6 +360,14 @@ static unsigned display_depth(CGDirectDisplayID id) {
     return r * 3;
 }
 
+// The display's HDR headroom (1 = SDR), or -1 when AppKit does not list it.
+static double display_edr(CGDirectDisplayID id) {
+    for (NSScreen *s in NSScreen.screens)
+        if ([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == id)
+            return s.maximumPotentialExtendedDynamicRangeColorComponentValue;
+    return -1;
+}
+
 // Is the display online and in the mode we asked for: the size in points,
 // backed by scale x the pixels (a 1x mode of the same size does not count)?
 static BOOL display_ready(CGDirectDisplayID id, unsigned w, unsigned h, unsigned scale) {
@@ -475,7 +492,15 @@ static void bring_up(int k) {
 
     CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
     settings.hiDPI = g_scale == 2 ? 1 : 0;
-    settings.modes = @[[[CGVirtualDisplayMode alloc] initWithWidth:v->w height:v->h refreshRate:g_refresh]];
+    CGVirtualDisplayMode *mode = [CGVirtualDisplayMode alloc];
+    if (v->depth == 30) {
+        if (![mode respondsToSelector:@selector(initWithWidth:height:refreshRate:transferFunction:)])
+            die("screen %u: depth 30 needs HDR virtual displays, which this macOS lacks", v->n);
+        mode = [mode initWithWidth:v->w height:v->h refreshRate:g_refresh transferFunction:1];
+    } else {
+        mode = [mode initWithWidth:v->w height:v->h refreshRate:g_refresh];
+    }
+    settings.modes = @[mode];
     if (![display applySettings:settings]) die("applySettings failed");
     v->settings = settings;
     v->did = display.displayID;
@@ -538,10 +563,16 @@ static void bring_up(int k) {
             dispatch_source_set_timer(poll, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
                                       500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
             change_end();  // up: the next change may start
-            unsigned depth = display_depth(did);
-            if (v->depth && depth && v->depth != depth)
-                die("screen %u: macOS gave display %u depth %u, not %u (macOS picks the depth)",
-                    v->n, did, depth, v->depth);
+            if (v->depth == 30) {
+                double edr = display_edr(did);
+                if (edr >= 0 && edr <= 1)
+                    die("screen %u: macOS did not make display %u HDR, so browsers would report "
+                        "depth 24, not 30", v->n, did);
+            } else {
+                unsigned depth = display_depth(did);
+                if (v->depth && depth && v->depth != depth)
+                    die("screen %u: macOS gave display %u depth %u, not %u", v->n, did, depth, v->depth);
+            }
             if (k + 1 < g_nscr) bring_up(k + 1);
             else up_done();
         } else if (CFAbsoluteTimeGetCurrent() > v->deadline) {
@@ -724,6 +755,8 @@ int main(int argc, char **argv) {
                 int got = sscanf(g, "%u%c%u%c%u%c", &w, &x1, &h, &x2, &depth, &extra);
                 if (!(got == 3 || got == 5) || (x1 | 0x20) != 'x' || (got == 5 && (x2 | 0x20) != 'x') || !w || !h)
                     die("bad -screen geometry '%s' (want WxH or WxHxD)", g);
+                if (got == 5 && depth != 24 && depth != 30)
+                    die("depth %u: macOS displays are 24 (SDR) or 30 (HDR)", depth);
                 int k = 0;
                 while (k < g_nscr && g_scr[k].n != (unsigned)n) k++;
                 if (k < g_nscr) die("screen %ld given twice", n);

@@ -46,7 +46,7 @@ vfb starts Xvfb with `-displayfd` and every Xvfb flag it was given (`-nolisten t
 
 ### macOS
 
-`-screen 0 1440x900 -scale 2` is a 1440x900-point HiDPI display backed by 2880x1800 pixels. The display gets the size in millimetres of a 218 ppi panel (2x) or a 109 ppi one (1x), or of `-dpi`, and P3 primaries unless `-gamut srgb` is given. Virtual displays are always 24-bit (8 bits per channel), so a `-screen` depth other than 24 is an error. With several `-screen`s vfb runs one child process per display, since a process holds one virtual display reliably, and stops them all together.
+`-screen 0 1440x900 -scale 2` is a 1440x900-point HiDPI display backed by 2880x1800 pixels. The display gets the size in millimetres of a 218 ppi panel (2x) or a 109 ppi one (1x), or of `-dpi`, and P3 primaries unless `-gamut srgb` is given. A depth of 24 (the default) is an SDR display; 30 is an HDR one, which is what a Mac's 30 means to a browser: Chrome reports `screen.colorDepth` 30, and matches `(dynamic-range: high)`, only on an HDR display, while Firefox reports 30 on either. (Virtual displays always scan out 8 bits per channel; HDR is what changes.) Other depths are an error. With several `-screen`s vfb runs one child process per display, since a process holds one virtual display reliably, and stops them all together.
 
 ### Windows
 
