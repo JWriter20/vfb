@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Builds the PyPI wheels and npm packages from the four vfb binaries.
+"""Builds the PyPI wheels and npm packages from the six vfb binaries.
 
     python3 scripts/package.py VERSION BINDIR OUTDIR
 
-BINDIR holds darwin/vfb (universal), linux-x64/vfb, linux-arm64/vfb and
-win32-x64/vfb.exe. OUTDIR gets pypi/*.whl and npm/*.tgz. Standard library
-only; the archives are reproducible (fixed timestamps, sorted entries).
+BINDIR holds darwin/vfb (universal), linux-x64/vfb, linux-arm64/vfb,
+linux-ia32/vfb, win32-x64/vfb.exe and win32-ia32/vfb.exe: every OS and arch
+Camoufox ships. OUTDIR gets pypi/*.whl and npm/*.tgz. Standard library only;
+the archives are reproducible (fixed timestamps, sorted entries).
 """
 
 import base64
@@ -34,7 +35,11 @@ PLATFORMS = [
      "vfb-linux-x64", ["linux"], ["x64"]),
     ("linux-arm64", "manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64",
      "vfb-linux-arm64", ["linux"], ["arm64"]),
+    ("linux-ia32", "manylinux_2_17_i686.manylinux2014_i686.musllinux_1_1_i686",
+     "vfb-linux-ia32", ["linux"], ["ia32"]),
     ("win32-x64", "win_amd64", "vfb-win32-x64", ["win32"], ["x64"]),
+    # 32-bit Python or Node on 64-bit Windows (Camoufox ships i686 there).
+    ("win32-ia32", "win32", "vfb-win32-ia32", ["win32"], ["ia32"]),
 ]
 
 

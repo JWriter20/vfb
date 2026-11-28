@@ -16,7 +16,7 @@ pip install vfb          # Python: vfb.path() is the binary; `vfb` is on PATH
 npm install vfb          # Node: require("vfb").path(); `npx vfb`
 ```
 
-Each carries the binary for its platform (macOS 12+ universal, Linux x86_64 and arm64, Windows x64). On Linux, install Xvfb too (`apt install xvfb`). On Windows, install the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) once, as administrator; `ci/install-vdd.ps1` does it on a machine nobody configured by hand.
+Each carries the binary for its platform (macOS 12+ universal, Linux x86_64, arm64 and i686, Windows x64 and x86: every platform Camoufox ships). On Linux, install Xvfb too (`apt install xvfb`). On Windows, install the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) once, as administrator; `ci/install-vdd.ps1` does it on a machine nobody configured by hand.
 
 ## Usage
 
@@ -63,7 +63,7 @@ cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o v
 
 ## Tests
 
-`tests/smoke.py SERVER` (Python standard library only) opens displays one at a time and two at once, checks through the OS itself that each is up at the asked-for mode, closes them by every stop path, and checks nothing is left: no process, no display, no lock or marker, no leaked memory (macOS `leaks`), no growth in ColorSync's device registry. CI runs it on Linux, macOS arm64 and x86_64, and Windows, where `ci/install-vdd.ps1` installs the driver first.
+`tests/smoke.py SERVER` (Python standard library only) opens displays one at a time and two at once, checks through the OS itself that each is up at the asked-for mode, closes them by every stop path, and checks nothing is left: no process, no display, no lock or marker, no leaked memory (macOS `leaks`), no growth in ColorSync's device registry. CI runs it on Linux (x86_64 and 32-bit builds), macOS arm64 and x86_64, and Windows (x64 and 32-bit builds), where `ci/install-vdd.ps1` installs the driver first.
 
 ## macOS: display changes are spaced out
 

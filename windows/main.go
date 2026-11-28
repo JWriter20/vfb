@@ -306,8 +306,14 @@ func hasMarker(n int) bool {
 // effective DPI over 96. The process is per-monitor DPI aware (main), or
 // Windows would answer 96 for every monitor.
 func scaleAt(x, y int32) float64 {
-	pt := uintptr(uint32(x)) | uintptr(uint32(y))<<32
-	h, _, _ := procMonitorFromPoint.Call(pt, monitorDefaultToNull)
+	// MonitorFromPoint takes a POINT by value: one register on 64-bit
+	// Windows, two stack slots (x, then y) on 32-bit.
+	var h uintptr
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		h, _, _ = procMonitorFromPoint.Call(uintptr(uint64(uint32(x))|uint64(uint32(y))<<32), monitorDefaultToNull)
+	} else {
+		h, _, _ = procMonitorFromPoint.Call(uintptr(uint32(x)), uintptr(uint32(y)), monitorDefaultToNull)
+	}
 	if h == 0 {
 		return 1
 	}

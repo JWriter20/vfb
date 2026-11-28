@@ -31,9 +31,11 @@ jobs:
         run: |
           go vet .
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o vfb .
+          CGO_ENABLED=0 GOARCH=386 go build -trimpath -ldflags="-s -w" -o vfb-386 .  # runs on x86_64 too
           CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o vfb-arm64 .  # compiles; not run
       - run: sudo apt-get update -q && sudo apt-get install -y -q xvfb x11-utils
       - run: python3 tests/smoke.py linux/vfb
+      - run: python3 tests/smoke.py linux/vfb-386
 
   macos:
     name: macos (${{ matrix.os }})
@@ -51,6 +53,11 @@ jobs:
           VFB_DEBUG: "1"  # on failure the error carries vfb's trace
 
   windows:
+    name: windows (${{ matrix.goarch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, 386]  # 386: 32-bit vfb on 64-bit Windows, as Camoufox i686 runs
     runs-on: windows-latest
     timeout-minutes: 15
     env:
@@ -66,6 +73,8 @@ jobs:
           cache: false
       - name: build
         working-directory: windows
+        env:
+          GOARCH: ${{ matrix.goarch }}
         run: go build -trimpath -ldflags="-s -w" -o vfb.exe .
       - name: install the Virtual Display Driver
         shell: pwsh

@@ -1,4 +1,4 @@
-# Builds the four vfb binaries, packages them for PyPI and npm
+# Builds the six vfb binaries, packages them for PyPI and npm
 # (scripts/package.py), and installs the packages on each OS to check they run.
 # A tag vX.Y.Z also publishes them, through trusted publishing (OIDC): no
 # tokens are stored. On pull requests everything but the publish runs.
@@ -44,7 +44,9 @@ jobs:
         run: |
           (cd linux && GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../bin/linux-x64/vfb .)
           (cd linux && GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../bin/linux-arm64/vfb .)
+          (cd linux && GOARCH=386 go build -trimpath -ldflags="-s -w" -o ../bin/linux-ia32/vfb .)
           (cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../bin/win32-x64/vfb.exe .)
+          (cd windows && GOOS=windows GOARCH=386 go build -trimpath -ldflags="-s -w" -o ../bin/win32-ia32/vfb.exe .)
           file bin/*/*
       - uses: actions/upload-artifact@v4
         with:
@@ -80,10 +82,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, wheel: "*manylinux*x86_64*.whl"}
-          - {os: macos-latest, wheel: "*macosx*.whl"}
-          - {os: macos-15-intel, wheel: "*macosx*.whl"}
-          - {os: windows-latest, wheel: "*win_amd64.whl"}
+          - {os: ubuntu-latest, wheel: "*manylinux*x86_64*.whl", npm: linux-x64, arch: x64}
+          - {os: macos-latest, wheel: "*macosx*.whl", npm: darwin, arch: arm64}
+          - {os: macos-15-intel, wheel: "*macosx*.whl", npm: darwin, arch: x64}
+          - {os: windows-latest, wheel: "*win_amd64.whl", npm: win32-x64, arch: x64}
+          # 32-bit Python and Node on 64-bit Windows.
+          - {os: windows-latest, wheel: "*-win32.whl", npm: win32-ia32, arch: x86}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -94,9 +98,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          architecture: ${{ matrix.arch }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          architecture: ${{ matrix.arch }}
       - name: pip
         shell: bash
         run: |
@@ -110,9 +116,8 @@ jobs:
       - name: npm
         shell: bash
         run: |
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            Linux-X64) plat=linux-x64 ;; macOS-*) plat=darwin ;; Windows-X64) plat=win32-x64 ;;
-          esac
+          plat=${{ matrix.npm }}
+          node -p 'process.platform + "-" + process.arch'
           mkdir npmtest && cd npmtest && echo '{}' > package.json
           npm install --no-save --no-audit --no-fund ../dist/npm/vfb-$plat-*.tgz ../dist/npm/vfb-[0-9]*.tgz
           node -e 'const fs = require("fs"), p = require("vfb").path(); fs.accessSync(p, fs.constants.X_OK); console.log(p)'
