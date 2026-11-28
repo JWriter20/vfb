@@ -465,7 +465,13 @@ func elevatedSetup(args []string) int {
 	// Windows PowerShell by full path (this runs as administrator), and
 	// without PSModulePath: run from PowerShell 7, it inherits 7's, and then
 	// cannot load its own built-in modules (Get-FileHash, Expand-Archive).
-	exe := filepath.Join(os.Getenv("SystemRoot"), `System32\WindowsPowerShell\v1.0\powershell.exe`)
+	// A 32-bit vfb on 64-bit Windows reaches the 64-bit one through
+	// Sysnative: System32 would give it the 32-bit one, and SetupAPI does
+	// not install devices from a 32-bit process there (ERROR_IN_WOW64).
+	exe := filepath.Join(os.Getenv("SystemRoot"), `Sysnative\WindowsPowerShell\v1.0\powershell.exe`)
+	if _, err := os.Stat(exe); err != nil {
+		exe = filepath.Join(os.Getenv("SystemRoot"), `System32\WindowsPowerShell\v1.0\powershell.exe`)
+	}
 	cmd := exec.Command(exe, append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
 		"-File", script}, ps...)...)
 	for _, e := range os.Environ() {
