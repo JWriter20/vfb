@@ -68,7 +68,7 @@ cd windows && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o v
 
 ## Release
 
-`.github/workflows/release.yml` builds the four binaries, packages them with `scripts/package.py` (reproducible wheels and npm tarballs, standard library only), and installs the packages on each OS. A tag `vX.Y.Z` also publishes them to PyPI and npm through trusted publishing.
+`.github/workflows/release.yml` builds the four binaries, packages them with `scripts/package.py` (reproducible wheels and npm tarballs, standard library only), and installs the packages on each OS. Every push to `main` also publishes them to PyPI and npm through trusted publishing, as the next patch of the `MAJOR.MINOR` in `VERSION` (after the highest `vMAJOR.MINOR.*` tag), and tags the commit with that version once both registries have it. To bump the minor or major version, edit `VERSION`.
 
 ## Tests
 

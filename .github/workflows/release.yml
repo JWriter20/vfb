@@ -1,23 +1,55 @@
 # Builds the six vfb binaries, packages them for PyPI and npm
 # (scripts/package.py), and installs the packages on each OS to check they run.
-# A tag vX.Y.Z also publishes them, through trusted publishing (OIDC): no
-# tokens are stored. On pull requests everything but the publish runs.
+# Every push to main publishes them, through trusted publishing (OIDC): no
+# tokens are stored. The version is VERSION (MAJOR.MINOR) plus the next patch
+# number after the highest vMAJOR.MINOR.* tag, and the commit is tagged with
+# it once both registries have it. Bump MAJOR.MINOR by editing VERSION. A
+# re-run of a released commit reuses its tag and skips what is already
+# published. On pull requests everything but the publish runs, as 0.0.0.
 name: release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# One release at a time, so two pushes never draw the same version.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the tags
+      - id: v
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "version=0.0.0" >> "$GITHUB_OUTPUT"; echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          base=$(tr -d ' \n' < VERSION)
+          echo "$base" | grep -Eq '^[0-9]+\.[0-9]+$' || { echo "VERSION must be MAJOR.MINOR, not '$base'"; exit 1; }
+          here=$(git tag --points-at HEAD -l "v$base.*" | head -1)
+          if [ -n "$here" ]; then
+            version=${here#v}  # a re-run: finish that release
+          else
+            last=$(git tag -l "v$base.*" | sed "s/^v$base\.//" | grep -E '^[0-9]+$' | sort -n | tail -1)
+            version=$base.$(( ${last:--1} + 1 ))
+          fi
+          echo "release $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"; echo "publish=true" >> "$GITHUB_OUTPUT"
+
   build-macos:
     runs-on: macos-latest
     timeout-minutes: 10
@@ -54,7 +86,7 @@ jobs:
           path: bin
 
   package:
-    needs: [build-macos, build-go]
+    needs: [version, build-macos, build-go]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -65,10 +97,11 @@ jobs:
           path: bin
           merge-multiple: true
       - name: package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; else version=0.0.0; fi
           chmod +x bin/*/vfb
-          python3 scripts/package.py "$version" bin dist
+          python3 scripts/package.py "$VERSION" bin dist
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -126,8 +159,8 @@ jobs:
           [ "$code" = 2 ] && grep -q "usage: vfb" usage.txt
 
   publish-pypi:
-    if: github.ref_type == 'tag'
-    needs: install
+    if: needs.version.outputs.publish == 'true'
+    needs: [version, install]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -140,10 +173,11 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/pypi
+          skip-existing: true  # a re-run
 
   publish-npm:
-    if: github.ref_type == 'tag'
-    needs: install
+    if: needs.version.outputs.publish == 'true'
+    needs: [version, install]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -159,6 +193,26 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: publish
         run: |
-          # The platform packages first: vfb depends on them.
-          for f in ./dist/npm/vfb-*-*.tgz; do npm publish "$f" --access public; done
-          npm publish ./dist/npm/vfb-[0-9]*.tgz --access public
+          # The platform packages first: vfb depends on them. A version
+          # already there (a re-run) is skipped.
+          for f in ./dist/npm/vfb-*-*.tgz ./dist/npm/vfb-[0-9]*.tgz; do
+            id=$(tar -xOzf "$f" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); p.name + "@" + p.version')
+            if npm view "$id" version >/dev/null 2>&1; then echo "$id already published"; continue; fi
+            npm publish "$f" --access public
+          done
+
+  # Tagged only once both registries have it; the tag (pushed with the
+  # workflow token) starts no other workflow.
+  tag:
+    needs: [version, publish-pypi, publish-npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          git tag "v$VERSION" "$GITHUB_SHA"
+          git push origin "v$VERSION" || [ "$(git ls-remote origin "refs/tags/v$VERSION" | cut -f1)" = "$GITHUB_SHA" ]
