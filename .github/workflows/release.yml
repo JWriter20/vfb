@@ -120,7 +120,7 @@ jobs:
           node -p 'process.platform + "-" + process.arch'
           mkdir npmtest && cd npmtest && echo '{}' > package.json
           npm install --no-save --no-audit --no-fund ../dist/npm/vfb-$plat-*.tgz ../dist/npm/vfb-[0-9]*.tgz
-          node -e 'const fs = require("fs"), p = require("vfb").path(); fs.accessSync(p, fs.constants.X_OK); console.log(p)'
+          node -e 'const fs = require("fs"), p = require("@jwriter20/vfb").path(); fs.accessSync(p, fs.constants.X_OK); console.log(p)'
           set +e; npx --no-install vfb -h 2> usage.txt; code=$?; set -e
           cat usage.txt
           [ "$code" = 2 ] && grep -q "usage: vfb" usage.txt

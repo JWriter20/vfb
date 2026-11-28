@@ -24,6 +24,9 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EPOCH = (1980, 1, 1, 0, 0, 0)
 REPO = "https://github.com/JWriter20/vfb"
+# npm refuses the bare name vfb (too close to vue, cfb, ...); the platform
+# packages are unscoped (vfb-darwin, ...), the command is still vfb.
+NPM_MAIN = "@jwriter20/vfb"
 SUMMARY = "A virtual display with Xvfb's command line on Linux, macOS and Windows"
 KEYWORDS = ["xvfb", "virtual-display", "headless", "display", "monitor"]
 
@@ -145,7 +148,7 @@ def npm_platform(version, bindir, plat, pkg, os_, cpu, out):
 
 
 def npm_main(version, out):
-    meta = {"name": "vfb", **common(version), "description": SUMMARY, "keywords": KEYWORDS,
+    meta = {"name": NPM_MAIN, **common(version), "description": SUMMARY, "keywords": KEYWORDS,
             "main": "index.js", "types": "index.d.ts", "bin": {"vfb": "bin/vfb.js"},
             "files": ["index.js", "index.d.ts", "bin"], "engines": {"node": ">=16"},
             "optionalDependencies": {p[2]: version for p in PLATFORMS}}
