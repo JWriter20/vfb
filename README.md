@@ -13,7 +13,7 @@ One virtual display command for Linux, macOS and Windows, with Xvfb's command li
 
 ```
 pip install vfb          # Python: vfb.path() is the binary; `vfb` is on PATH
-npm install vfb          # Node: require("vfb").path(); `npx vfb`
+npm install @jwriter20/vfb   # Node: require("@jwriter20/vfb").path(); `npx vfb`
 ```
 
 Each carries the binary for its platform (macOS 12+ universal, Linux x86_64, arm64 and i686, Windows x64 and x86: every platform Camoufox ships). On Linux, install Xvfb too (`apt install xvfb`). On Windows, install the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) once, as administrator; `ci/install-vdd.ps1` does it on a machine nobody configured by hand.
